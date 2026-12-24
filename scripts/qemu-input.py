@@ -6,6 +6,9 @@
   tap X Y              touch at X Y and lift, in points (pixels of the screen divided by run-qemu.py --scale)
   swipe X1 Y1 X2 Y2    touch at X1 Y1, move to X2 Y2 in eight steps, lift
   home                 press the Home key (VirtioInput.cpp: Home presses the Home button)
+  key QCODE[+QCODE..]  press keys together (QEMU's names: a, ret, spc, shift, meta_l is Command)
+  type TEXT            type ASCII text on the hardware keyboard
+  draw X1 Y1 X2 Y2     the pointer as the Apple Pencil (Option held); scripts/qemu-pencil.py draws with changing pressure and tilt
   shot NAME            screenshot to RUN_DIR/NAME.png
   sleep N              wait N seconds
 
@@ -62,6 +65,37 @@ def button(down):
     return [{'type': 'btn', 'data': {'down': down, 'button': 'left'}}]
 
 
+def keys(codes, down):
+    qmp('input-send-event', events=[{'type': 'key', 'data': {'down': down, 'key': {'type': 'qcode', 'data': code}}} for code in codes])
+
+
+def press(codes):
+    keys(codes, True)
+    time.sleep(0.03)
+    keys(reversed(codes), False)
+    time.sleep(0.03)
+
+
+PLAIN = {' ': 'spc', '\n': 'ret', '-': 'minus', '=': 'equal', '[': 'bracket_left', ']': 'bracket_right', '\\': 'backslash', ';': 'semicolon',
+         "'": 'apostrophe', '`': 'grave_accent', ',': 'comma', '.': 'dot', '/': 'slash'}
+SHIFTED = dict(zip('!@#$%^&*()_+{}|:"~<>?', "1234567890-=[]\\;'`,./"))
+
+
+def character(c):
+    if c.isupper() or c in SHIFTED:
+        return ['shift', *character(SHIFTED.get(c, c.lower()))]
+    return [PLAIN.get(c, c)]
+
+
+def swipe(x1, y1, x2, y2):
+    qmp('input-send-event', events=position(x1, y1) + button(True))
+    for i in range(1, 9):
+        time.sleep(0.05)
+        qmp('input-send-event', events=position(x1 + (x2 - x1) * i / 8, y1 + (y2 - y1) * i / 8))
+    time.sleep(0.05)
+    qmp('input-send-event', events=button(False))
+
+
 qmp('qmp_capabilities')
 steps = list(args.steps)
 while steps:
@@ -73,13 +107,17 @@ while steps:
         time.sleep(0.15)
         qmp('input-send-event', events=button(False))
     elif step == 'swipe':
-        x1, y1, x2, y2 = (float(steps.pop(0)) for _ in range(4))
-        qmp('input-send-event', events=position(x1, y1) + button(True))
-        for i in range(1, 9):
-            time.sleep(0.05)
-            qmp('input-send-event', events=position(x1 + (x2 - x1) * i / 8, y1 + (y2 - y1) * i / 8))
+        swipe(*(float(steps.pop(0)) for _ in range(4)))
+    elif step == 'draw':
+        keys(['alt'], True)
+        swipe(*(float(steps.pop(0)) for _ in range(4)))
         time.sleep(0.05)
-        qmp('input-send-event', events=button(False))
+        keys(['alt'], False)
+    elif step == 'key':
+        press(steps.pop(0).split('+'))
+    elif step == 'type':
+        for c in steps.pop(0):
+            press(character(c))
     elif step == 'home':
         qmp('send-key', keys=[{'type': 'qcode', 'data': 'home'}])
     elif step == 'shot':

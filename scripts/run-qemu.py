@@ -53,10 +53,10 @@ parser.add_argument('--shared-window-cache', choices=('wb', 'device'), default='
                     help='how package/SharedWindow.cpp maps the window in the guest: write-back cacheable, as this '
                          'Mac maps the file, or device memory')
 parser.add_argument('--metal', action='store_true',
-                    help='give the guest a Metal device whose work runs on this Mac\'s GPU (package/QemuMetal): a 2 GiB '
+                    help='give the guest a Metal device whose work runs on this Mac\'s GPU (package/QemuMetal): a 4 GiB '
                          'window unless --shared-window says otherwise, and qemu-metal-host serving it (build-qemu-metal.py '
                          'host), with its log in RUN_DIR/metal-host.log. The payload carries the plugin (build-qemu-metal.py guest)')
-parser.add_argument('--metal-clients', default='iconservicesagent,CollectionsPoster,PosterBoard,WidgetRenderer_Default,com.apple.WebKit.GPU',
+parser.add_argument('--metal-clients', default='iconservicesagent,CollectionsPoster,PosterBoard,WidgetRenderer_Default,com.apple.WebKit.GPU,MobileNotes,Camera,MobileSlideShow',
                     help='with --metal, the processes besides the render server that get a device, separated by commas (at most '
                          'eight at a time): the kernel grants each its connection, which its sandbox would refuse. Core Image '
                          'without Metal crashes the icon service, and Settings waits on it')
@@ -70,6 +70,9 @@ parser.add_argument('--net', choices=('none', 'local', 'user'), default='none',
 parser.add_argument('--agent', action='store_true',
                     help='with --net, let the guest\'s development helper (package/GuestAgent) reach scripts/guest-agent.py through '
                          'RUN_DIR/agent.sock: its log, files and applications')
+parser.add_argument('--no-keyboard', action='store_true',
+                    help='no hardware keyboard in the guest, so that iPadOS shows its own on the screen. Otherwise the keys typed into '
+                         'the window (or scripts/qemu-input.py key) are a USB keyboard\'s (package/HidDevices.cpp)')
 parser.add_argument('--accel', choices=('tcg', 'hvf'), default='tcg',
                     help='tcg emulates a Cortex-A710; hvf runs the guest on this Mac\'s CPU (Hypervisor.framework). The '
                          'payload must be built for the same accelerator: UNIXNU_QEMU_ACCEL=hvf for hvf')
@@ -84,7 +87,7 @@ if args.scale is None:
 if args.native_user and args.os_root:
     parser.error('--native-user boots from md0; leave out --os-root')
 if args.metal and not args.shared_window:
-    args.shared_window = 2048
+    args.shared_window = 4096
 metal_host = ROOT / 'build/qemu-metal/qemu-metal-host'
 if args.metal and not metal_host.is_file():
     raise SystemExit(f'{metal_host} missing (scripts/build-qemu-metal.py host)')
@@ -236,8 +239,10 @@ if args.os_root:
                                                   'locking': 'off'}}),
                 '-device', 'virtio-blk-device,drive=systemos',
                 # The pointer and keyboard of the QEMU window for package/VirtioInput.cpp: a click and drag is a touch,
-                # Home or F1 is the Home button. QEMU sends its input to them once the driver has started them.
-                '-device', 'virtio-tablet-device', '-device', 'virtio-keyboard-device']
+                # with Option held a stroke of the Apple Pencil; Home or F1 is the Home button. QEMU sends its input to them once the
+                # driver has started them.
+                '-device', 'virtio-tablet-device', '-device', 'virtio-keyboard-device',
+                '-fw_cfg', f'name=opt/org.unixnu/keyboard,string={int(not args.no_keyboard)}']
 if args.net != 'none':
     if not args.os_root:
         raise SystemExit('--net needs --os-root')

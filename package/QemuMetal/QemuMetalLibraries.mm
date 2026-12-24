@@ -31,6 +31,7 @@ long qemu_metal_extern_names(const void *library, char *out, size_t size);
 void qemu_metal_add_libraries(Class device);
 void qemu_metal_set_resolves(const struct QemuMetalResolve *resolves);
 void *qemu_metal_planar_texture(void *surface, QMPlanar *request);
+bool qemu_metal_set_sampler_lod(void *encoder, uint32_t stage, void *sampler, uint32_t index, float lodMin, float lodMax);
 void qemu_metal_log(const char *format, ...) __attribute__((format(printf, 1, 2)));
 }
 
@@ -370,6 +371,24 @@ RETAINED id surfaceTexture(id self, SEL selector, MTLTextureDescriptor *d, IOSur
     if (texture) ((void (*)(id, SEL, const void *))objc_msgSend)(texture, sel_registerName("setSurface:"), CFRetain(surface));
     return texture;
 }
+// Samplers with a range of levels of their own, which the frontend lacks. The plain form goes first: it checks the object.
+template <int stage> void samplerLod(id self, SEL, id sampler, float lodMin, float lodMax, NSUInteger index) {
+    static const SEL plain[] = {@selector(setSamplerState:atIndex:), @selector(setVertexSamplerState:atIndex:), @selector(setFragmentSamplerState:atIndex:)};
+    ((void (*)(id, SEL, id, NSUInteger))objc_msgSend)(self, plain[stage], sampler, index);
+    if (sampler && [sampler isKindOfClass:objc_getClass("NBSampler")])
+        qemu_metal_set_sampler_lod(handleOf(self), stage, handleOf(sampler), (uint32_t)index, lodMin, lodMax);
+}
+// A CAMetalLayer's drawable (PencilKit's ink while the pen is down). Its surface has the picture once the command buffer is complete: the
+// copy out of the window runs before the handlers do.
+void presentDrawable(id self, SEL, id<MTLDrawable> drawable) {
+    if (drawable) [(id<MTLCommandBuffer>)self addCompletedHandler:^(id<MTLCommandBuffer>) {[drawable present];}];
+}
+void presentDrawableAt(id self, SEL, id<MTLDrawable> drawable, CFTimeInterval time) {
+    if (drawable) [(id<MTLCommandBuffer>)self addCompletedHandler:^(id<MTLCommandBuffer>) {[drawable presentAtTime:time];}];
+}
+void presentDrawableAfter(id self, SEL, id<MTLDrawable> drawable, CFTimeInterval duration) {
+    if (drawable) [(id<MTLCommandBuffer>)self addCompletedHandler:^(id<MTLCommandBuffer>) {[drawable presentAfterMinimumDuration:duration];}];
+}
 NSArray<NSString *> *externNames(id self, SEL) {
     std::vector<char> text(1 << 16);
     const long count = qemu_metal_extern_names(handleOf(self), text.data(), text.size());
@@ -406,6 +425,13 @@ extern "C" void qemu_metal_add_libraries(Class device) {
         gRender = method_setImplementation(render, (IMP)renderEncoder);
     Class library = objc_getClass("NBLibrary");
     if (!library) return;
+    Class buffer = objc_getClass("NBCommandBuffer");
+    class_addMethod(buffer, @selector(presentDrawable:), (IMP)presentDrawable, "v24@0:8@16");
+    class_addMethod(buffer, @selector(presentDrawable:atTime:), (IMP)presentDrawableAt, "v32@0:8@16d24");
+    class_addMethod(buffer, @selector(presentDrawable:afterMinimumDuration:), (IMP)presentDrawableAfter, "v32@0:8@16d24");
+    class_addMethod(objc_getClass("NBComputeEncoder"), @selector(setSamplerState:lodMinClamp:lodMaxClamp:atIndex:), (IMP)samplerLod<0>, "v40@0:8@16f24f28Q32");
+    class_addMethod(objc_getClass("NBRenderEncoder"), @selector(setVertexSamplerState:lodMinClamp:lodMaxClamp:atIndex:), (IMP)samplerLod<1>, "v40@0:8@16f24f28Q32");
+    class_addMethod(objc_getClass("NBRenderEncoder"), @selector(setFragmentSamplerState:lodMinClamp:lodMaxClamp:atIndex:), (IMP)samplerLod<2>, "v40@0:8@16f24f28Q32");
     class_addMethod(library, sel_registerName("externFunctionNames"), (IMP)externNames, "@16@0:8");
     if (!gSpecialized)
         gSpecialized = method_setImplementation(class_getInstanceMethod(library, @selector(newFunctionWithName:constantValues:error:)), (IMP)specialized);

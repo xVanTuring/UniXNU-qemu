@@ -20,6 +20,7 @@ uint64_t mach_absolute_time(void);
 volatile uint64_t native_shared_window_base, native_shared_window_size, native_shared_window_answers;
 volatile uint32_t native_shared_window_stage;
 void native_shared_window_probe(void);
+void *native_shared_window_page(uint64_t offset, uint64_t bytes);
 bool native_fw_cfg_read(const char *name, char *text, size_t capacity);
 }
 
@@ -115,6 +116,12 @@ void tick(OSObject *, IOTimerEventSource *source) {
     }
     source->setTimeoutMS(1);
 }
+}
+
+// Part of the window's first 64 KiB, the kernel's own (HidDevices.cpp: the pencil's samples), or null without a window.
+void *native_shared_window_page(uint64_t offset, uint64_t bytes) {
+    if (!mapping || offset < 0x1000 || bytes > 0x10000 || offset + bytes > 0x10000) return nullptr;
+    return reinterpret_cast<void *>(mapping->getVirtualAddress() + offset);
 }
 
 void native_shared_window_probe(void) {

@@ -67,7 +67,7 @@ def check():
     server, instrument = host(), instruments()
     window = OUT / 'check-window.bin'
     with window.open('wb') as f:
-        f.truncate(512 << 20)
+        f.truncate(2048 << 20)
     log = OUT / 'check-host.log'
     log.unlink(missing_ok=True)
     process = subprocess.Popen([str(server), '--window', str(window), '--log', str(log)])
@@ -206,6 +206,40 @@ def agent():
     return re.search(r'^CDHash=([a-f0-9]{40})$', detail, re.M)[1]
 
 
+APPLICATIONS = OUT / 'applications'
+
+
+def applications():
+    # This board's own applications (package/PencilTest), for /Applications in the guest: Info.plist, the strings of each language, the
+    # executable and an ad-hoc signature, which the owner trust cache then makes good.
+    shutil.rmtree(APPLICATIONS, ignore_errors=True)
+    sdk = subprocess.check_output(['xcrun', '--sdk', 'iphoneos', '--show-sdk-path'], text=True).strip()
+    hashes = []
+    for name, identifier in [('PencilTest', 'tech.xvanturing.penciltest')]:
+        source, bundle_path = ROOT / 'kits/qemu' / name, APPLICATIONS / f'{name}.app'
+        bundle_path.mkdir(parents=True)
+        run(['xcrun', 'clang', '-target', 'arm64-apple-ios17.0', '-isysroot', sdk, '-fobjc-arc', '-O1', '-Wall', '-Wextra', '-Werror',
+             '-Wno-unused-parameter', source / f'{name}.m', '-framework', 'UIKit', '-framework', 'CoreGraphics', '-framework', 'Foundation',
+             '-o', bundle_path / name])
+        for language in source.glob('*.lproj'):
+            shutil.copytree(language, bundle_path / language.name)
+        (bundle_path / 'Info.plist').write_bytes(plistlib.dumps(dict(
+            CFBundleIdentifier=identifier, CFBundleExecutable=name, CFBundleName=name, CFBundlePackageType='APPL', CFBundleVersion='1',
+            CFBundleShortVersionString='1.0', CFBundleDevelopmentRegion='en', CFBundleLocalizations=['en', 'zh-Hans'],
+            CFBundleInfoDictionaryVersion='6.0', CFBundleSupportedPlatforms=['iPhoneOS'], DTPlatformName='iphoneos', LSRequiresIPhoneOS=True,
+            MinimumOSVersion='17.0', UIDeviceFamily=[2], UILaunchScreen={}, UIRequiresFullScreen=True, UIStatusBarHidden=True,
+            UISupportedInterfaceOrientations=['UIInterfaceOrientationPortrait', 'UIInterfaceOrientationPortraitUpsideDown',
+                                              'UIInterfaceOrientationLandscapeLeft', 'UIInterfaceOrientationLandscapeRight']),
+            fmt=plistlib.FMT_BINARY))
+        entitlements = OUT / f'{name}-entitlements.plist'
+        entitlements.write_bytes(plistlib.dumps({'application-identifier': identifier, 'platform-application': True,
+                                                 'com.apple.private.security.no-container': True, 'com.apple.private.security.no-sandbox': True}))
+        run(['codesign', '--force', '--sign', '-', '--pagesize', '4096', '--entitlements', entitlements, bundle_path])
+        detail = subprocess.run(['codesign', '--display', '--verbose=4', bundle_path], capture_output=True, text=True, check=True).stderr
+        hashes.append(re.search(r'^CDHash=([a-f0-9]{40})$', detail, re.M)[1])
+    return hashes
+
+
 def trust(*cdhashes):
     # The owner module of make-owner-trust-bundle.py with the CDHashes of this board's binaries, then the original modules byte for byte: the OS volume's,
     # SystemOS's and the application cryptex's.
@@ -257,7 +291,7 @@ def seed():
             shutil.copytree(BUNDLE, target, symlinks=False)
             for path in [target, *target.rglob('*')]:
                 os.chmod(path, 0o755 if path.is_dir() or path.name == 'QemuMetal' else 0o644)
-            for source, place in extra:
+            for source, place in [*extra, (APPLICATIONS, 'applications')]:
                 target = mount / 'ngpu' / place
                 shutil.rmtree(target, ignore_errors=True)
                 target.parent.mkdir(parents=True, exist_ok=True)
@@ -304,7 +338,7 @@ def seed():
 
 def guest():
     OUT.mkdir(parents=True, exist_ok=True)
-    trust(bundle(), agent())
+    trust(bundle(), agent(), *applications())
     seed()
 
 

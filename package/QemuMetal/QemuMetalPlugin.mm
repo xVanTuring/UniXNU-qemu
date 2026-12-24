@@ -18,6 +18,7 @@
 extern "C" void qemu_metal_set_window(void *base, uint64_t bytes);
 extern "C" void qemu_metal_add_libraries(Class device);
 extern "C" void qemu_metal_answer_gaps(Class cls);
+extern "C" bool qemu_metal_answer(const char *selector, uint64_t *value);
 extern "C" void qemu_metal_trace_base(Class device);
 extern "C" void qemu_metal_watch_crashes(void);
 extern "C" void qemu_metal_complete_frontend(void *device);
@@ -107,6 +108,12 @@ id open(unsigned port) {
     qemu_metal_complete_frontend((__bridge void *)device);
     qemu_metal_add_libraries(object_getClass(device));
     qemu_metal_answer_gaps(object_getClass(device));
+    // The frontend withholds the extended-range ten-bit formats, so that the render server keeps an eight-bit framebuffer. Everyone else gets
+    // the Mac's answer: a CAMetalLayer of PencilKit's raises without them.
+    uint64_t extended = 0;
+    if (strcmp(getprogname(), "backboardd") && qemu_metal_answer("supportsExtendedXR10Formats", &extended) && extended)
+        class_replaceMethod(object_getClass(device), sel_registerName("supportsExtendedXR10Formats"),
+                            imp_implementationWithBlock(^BOOL(id) {return YES;}), "B16@0:8");
     qemu_metal_trace_base(object_getClass(device));
     if (strcmp(getprogname(), "backboardd")) qemu_metal_watch_crashes();
     if (Class objects = objc_getClass("NBObject")) qemu_metal_answer_gaps(objects);

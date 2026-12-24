@@ -293,6 +293,18 @@ reference.parent.mkdir(parents=True,exist_ok=True)
 reference.write_bytes(kernel.read_bytes());reference.with_suffix('.json').write_bytes(kernel.with_suffix('.json').read_bytes())
 print(run(['python3',ROOT/'scripts/build-sheng-hid-input.py'],text=True),end='')
 hid_dir=ROOT/'build/sheng-hid-input'
+# The pencil and the keyboard (HidDevices.cpp): one more subclass of the original IOHIDDevice, with the methods NativeHidInput overrides, so
+# that builder's bindings are all it needs; HidDevices.cpp runs its class's initializer after NativeHidInput's.
+hid_devices_source=ROOT/'kits/qemu/HidDevices.cpp'
+hid_devices_obj=OUT/'HidDevices.o';hid_devices_late=OUT/'HidDevices.late.o'
+run([str(hid_devices_source) if str(arg)==str(source) else str(hid_devices_obj) if str(arg)==str(OUT/'LegacyDisplayProbe.o') else arg for arg in cmd]
+    +['-I',str(hid_dir)],cwd=r['directory'])
+bound={line.split()[1] for line in (hid_dir/'original-bindings.S').read_text().splitlines() if line.startswith('.globl')}
+hid_imports={name for name in undefined_symbols(hid_devices_obj.read_bytes()) if '11IOHIDDevice' in name}
+require(hid_imports<=bound,'Only the qualified original IOHIDDevice imports: '+' '.join(sorted(hid_imports-bound)))
+run([llvm/'llvm-objcopy','--remove-section=__DATA,__mod_init_func','--globalize-symbol=__GLOBAL__sub_I_HidDevices.cpp',hid_devices_obj,hid_devices_late])
+require(code(hid_devices_obj.read_bytes(),macho(hid_devices_obj.read_bytes()))==code(hid_devices_late.read_bytes(),macho(hid_devices_late.read_bytes())),
+        'Owned HID device instructions unchanged by late init staging')
 print(run(['python3',ROOT/'scripts/build-arm-driver.py','NativeKeyStoreEvents'],text=True),end='')
 keyevents=ROOT/'build/apple-key-store-state'
 keyevents_late=keyevents/'NativeKeyStoreEvents.late.o'
@@ -303,9 +315,9 @@ require(code((keyevents/'NativeKeyStoreEvents.o').read_bytes(),macho((keyevents/
         code(keyevents_late.read_bytes(),macho(keyevents_late.read_bytes())),'Owned event-service instructions unchanged by late init staging')
 run(['xcrun','ar','rcs',archive,late,OUT/'original-bindings.o',OUT/'LegacyDisplayProbe.o',keystore_obj,keyevents_late,
      hid_obj,touch_obj,virtio_input_obj,virtio_net_late,shared_window_obj,metal_publish_obj,accelerator_late,OUT/'accelerator-bindings.o',
-     hid_dir/'NativeHidInput.late.o',hid_dir/'hid-original-bindings.o'])
+     hid_devices_late,hid_dir/'NativeHidInput.late.o',hid_dir/'hid-original-bindings.o'])
 sources=[ROOT/'drivers/GopFramebuffer/NativeLegacyDisplay.cpp',ROOT/'drivers/GopFramebuffer/NativeLegacyRequest.h',source,
-         keystore_source,ROOT/'drivers/AppleKeyStoreState/NativeKeyStoreEvents.cpp',hid_source,touch_source,virtio_input_source,virtio_net_source,
+         keystore_source,ROOT/'drivers/AppleKeyStoreState/NativeKeyStoreEvents.cpp',hid_source,touch_source,virtio_input_source,virtio_net_source,hid_devices_source,
          shared_window_source,metal_publish_source,accelerator_source,ROOT/'drivers/QemuMetalFrontend/OriginalAcceleratorABI.h',
          ROOT/'drivers/ShengHidInput/NativeHidInput.cpp',ROOT/'scripts/build-sheng-hid-input.py']
 print(run(['python3',ROOT/'scripts/build-arm-driver.py','NativeGOPPresenter'],text=True),end='')

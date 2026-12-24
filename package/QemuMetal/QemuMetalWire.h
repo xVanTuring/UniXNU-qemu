@@ -14,16 +14,16 @@
 #define QM_MAGIC 0x4c544d51u                 // "QMTL"
 #define QM_VERSION 1u
 
-// The window is cut into slots, one per process with a device: slot 0, the render server's, is half of it, and eight more share the other
-// half (128 MiB each in a 2 GiB window). The kernel maps a process its own slot only (QemuMetalAccelerator.cpp); the host serves each.
+// The window is cut into slots, one per process with a device: slot 0, the render server's, is a quarter of it, and eight more share the rest
+// (384 MiB each in a 4 GiB window: PencilKit draws into several full-screen textures at 2736x2048). The kernel maps a process its own slot only (QemuMetalAccelerator.cpp); the host serves each.
 // Every offset below is within a slot.
 #define QM_SLOTS 9u
 #define QM_SLOT_ALIGNMENT 0x4000ull
 static inline void qm_slot(uint64_t window, unsigned slot, uint64_t *offset, uint64_t *bytes) {
-    const uint64_t half = window / 2 / QM_SLOT_ALIGNMENT * QM_SLOT_ALIGNMENT;
-    const uint64_t each = (window - half) / (QM_SLOTS - 1) / QM_SLOT_ALIGNMENT * QM_SLOT_ALIGNMENT;
-    *offset = slot ? half + (slot - 1) * each : 0;
-    *bytes = slot ? each : half;
+    const uint64_t first = window / 4 / QM_SLOT_ALIGNMENT * QM_SLOT_ALIGNMENT;
+    const uint64_t each = (window - first) / (QM_SLOTS - 1) / QM_SLOT_ALIGNMENT * QM_SLOT_ALIGNMENT;
+    *offset = slot ? first + (slot - 1) * each : 0;
+    *bytes = slot ? each : first;
 }
 // A slot: the kernel's mailbox (SharedWindow.cpp) keeps the first 64 KiB of slot 0.
 #define QM_CONTROL 0x10000ull
@@ -187,10 +187,12 @@ enum QMCommand {
     QC_TEXTURE_TO_BUFFER,        // QCBufferTexture
     QC_GENERATE_MIPMAPS,         // uint64_t texture
     QC_IMAGEBLOCK,               // uint64_t width, height: a compute encoder's imageblock (QemuMetalRemote.cpp adds the selector)
+    QC_SAMPLER_LOD,              // QCSamplerLod: QC_SAMPLER with a range of levels in place of the sampler's own
 };
 struct QCEvent {uint64_t event, value;};
 struct QCFence {uint64_t fence, stages;};
 struct QCBind {uint64_t stage, index, value;};      // stage: 0 compute, 1 vertex, 2 fragment
+struct QCSamplerLod {uint64_t stage, index, value; float lodMin, lodMax;};
 struct QCDispatch {uint64_t size[3], perGroup[3], threads;};
 struct QCDraw {uint64_t primitive, start, count, instances, baseInstance;};
 struct QCDrawIndexed {uint64_t primitive, count, indexType, indices, instances; int64_t baseVertex; uint64_t baseInstance;};

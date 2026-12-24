@@ -242,7 +242,6 @@ NmbDevice *gDevice;
 std::mutex gCompletionLock;
 std::condition_variable gCompletionWake;
 std::unordered_map<uint64_t, NmbCommandBuffer *> gCommitted;
-std::vector<NmbCommandBuffer *> gToSchedule;
 struct Notify {NmbEvent *event; uint64_t value; void (*handler)(void *, uint64_t); void *context;};
 std::vector<Notify> gNotifies;
 
@@ -317,13 +316,7 @@ void *completionLoop(void *) {
     pthread_setname_np("qemu-metal completions");
     uint64_t read = 0;
     for (unsigned idle = 0;;) {
-        std::vector<NmbCommandBuffer *> schedule;
-        {
-            std::lock_guard<std::mutex> lock(gCompletionLock);
-            schedule.swap(gToSchedule);
-        }
-        for (NmbCommandBuffer *commandBuffer : schedule) deliverScheduled(commandBuffer);
-        bool worked = !schedule.empty();
+        bool worked = false;
         const uint64_t written = load(&control()->completionsWritten);
         while (read < written) {
             QMCompletion record;
@@ -342,7 +335,7 @@ void *completionLoop(void *) {
         if (pollNotifies()) worked = true, idle = 0;
         if (worked) {idle = 0; continue;}
         std::unique_lock<std::mutex> lock(gCompletionLock);
-        if (gCommitted.empty() && gToSchedule.empty() && gNotifies.empty())
+        if (gCommitted.empty() && gNotifies.empty())
             gCompletionWake.wait_for(lock, std::chrono::milliseconds(50));
         else {
             lock.unlock();
@@ -891,10 +884,10 @@ size_t nmb_library_function_name(const NmbLibrary *library, uint32_t index, char
     if (!library || index >= library->names.size()) return 0;
     return (size_t)snprintf(out, size, "%s", library->names[index].c_str());
 }
-NmbFunction *nmb_function_new_specialized(NmbLibrary *library, const char *name, const struct NmbConstant *constants, uint32_t count) {
+static NmbFunction *functionNamed(NmbLibrary *library, const char *name, const struct NmbConstant *constants, uint32_t count, bool specialized) {
     if (!library || !name) return refuse<NmbFunction>("no library or name");
     std::vector<unsigned char> payload(sizeof(QMFunction));
-    const QMFunction header = {library->handle, strlen(name) + 1, count};
+    const QMFunction header = {library->handle, strlen(name) + 1, specialized ? count : QM_NONE};
     memcpy(payload.data(), &header, sizeof header);
     auto append = [&](const void *bytes, size_t n) {
         payload.insert(payload.end(), static_cast<const unsigned char *>(bytes), static_cast<const unsigned char *>(bytes) + n);
@@ -912,7 +905,12 @@ NmbFunction *nmb_function_new_specialized(NmbLibrary *library, const char *name,
     if (!call(QM_FUNCTION, payload.data(), payload.size(), reply)) return nullptr;
     return new NmbFunction{reply.handle, replyWord(reply, 0)};
 }
-NmbFunction *nmb_function_new(NmbLibrary *library, const char *name) {return nmb_function_new_specialized(library, name, nullptr, 0);}
+// An empty set of constants still specializes: PencilKit's kernels ask which of their constants are defined, and Metal makes no pipeline of a
+// function that was not specialized and has any.
+NmbFunction *nmb_function_new_specialized(NmbLibrary *library, const char *name, const struct NmbConstant *constants, uint32_t count) {
+    return functionNamed(library, name, constants, count, true);
+}
+NmbFunction *nmb_function_new(NmbLibrary *library, const char *name) {return functionNamed(library, name, nullptr, 0, false);}
 void nmb_function_release(NmbFunction *function) {
     if (!function) return;
     releaseLater(function->handle);
@@ -1146,10 +1144,8 @@ bool nmb_command_buffer_commit(NmbCommandBuffer *commandBuffer) {
     }
     commandBuffer->commands.clear();
     commandBuffer->commands.shrink_to_fit();
-    {
-        std::lock_guard<std::mutex> lock(gCompletionLock);
-        gToSchedule.push_back(commandBuffer);
-    }
+    // Here, where the caller still holds it: the completion may have come already, and its owner may let it go once this returns.
+    deliverScheduled(commandBuffer);
     gCompletionWake.notify_all();
     // GPU work into shadowed memory (an IOSurface) is back in it before the commit returns. The display driver copies a swapped surface
     // when the swap is submitted (NativeLegacyDisplay, offline-legacy-cpu-present) and waits for no GPU, so the render server, which
@@ -1291,6 +1287,10 @@ bool nmb_encoder_set_texture(NmbEncoder *encoder, uint32_t stage, NmbTexture *te
 bool nmb_encoder_set_sampler(NmbEncoder *encoder, uint32_t stage, NmbSampler *sampler, uint32_t index) {
     if (!encoder || stage > 2) return fail("bad sampler binding");
     return emit(encoder, QC_SAMPLER, QCBind{stage, index, sampler ? sampler->handle : 0});
+}
+extern "C" bool qemu_metal_set_sampler_lod(void *encoder, uint32_t stage, void *sampler, uint32_t index, float lodMin, float lodMax) {
+    if (!encoder || !sampler || stage > 2) return fail("bad sampler binding");
+    return emit(static_cast<NmbEncoder *>(encoder), QC_SAMPLER_LOD, QCSamplerLod{stage, index, static_cast<NmbSampler *>(sampler)->handle, lodMin, lodMax});
 }
 bool nmb_compute_set_pipeline(NmbEncoder *encoder, NmbComputePipeline *pipeline) {
     if (!pipeline) return fail("no pipeline");

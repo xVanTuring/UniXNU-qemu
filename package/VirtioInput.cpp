@@ -3,8 +3,10 @@
 // sections 4.2 (MMIO transport) and 5.8 (input device); the events are Linux evdev (type, code, value).
 //
 // The tablet's left button down is one finger at the pointer, its motion moves the finger, the button up lifts it: the
-// finger set of TouchState.cpp, which NativeHidInput reports as each frame is published. On the keyboard, Home and F1 press Home through
-// NativeHidInput's command word. Every input device found is polled every 8 ms (the event queue asks for no interrupts).
+// finger set of TouchState.cpp, which NativeHidInput reports as each frame is published. While Option is held the pointer is the Apple
+// Pencil instead (HidDevices.cpp): the digit keys set its pressure, minus and equals its altitude, comma and period its azimuth. On the
+// keyboard, Home and F1 press Home through NativeHidInput's command word; the other keys go to the keyboard of HidDevices.cpp. Every input
+// device found is polled every 8 ms (the event queue asks for no interrupts).
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOService.h>
 #include <IOKit/IOWorkLoop.h>
@@ -21,6 +23,8 @@ void native_touch_published(void);
 volatile uint32_t native_virtio_input_devices, native_virtio_input_events, native_virtio_input_touches,
     native_virtio_input_keys, native_virtio_input_failures;
 void native_virtio_input_probe(void);
+void native_pencil_sample(uint32_t x, uint32_t y, uint32_t pressure, uint32_t altitude, uint32_t azimuth, uint32_t flags);
+bool native_keyboard_key(uint16_t code, bool down);
 }
 
 namespace {
@@ -28,6 +32,7 @@ constexpr unsigned kQueueSize = 64;
 constexpr uint32_t kDeviceInput = 18;
 constexpr uint16_t kEvSyn = 0, kEvKey = 1, kEvAbs = 3;
 constexpr uint16_t kAbsX = 0, kAbsY = 1, kBtnLeft = 0x110, kBtnTouch = 0x14a, kKeyHome = 102, kKeyF1 = 59;
+constexpr uint16_t kKeyOne = 2, kKeyZero = 11, kKeyMinus = 12, kKeyEqual = 13, kKeyComma = 51, kKeyPeriod = 52, kKeyLeftAlt = 56, kKeyRightAlt = 100;
 constexpr int kTouchWidth = 30480, kTouchHeight = 20320;   // the axes of TouchState.cpp's finger set
 
 struct Descriptor { uint64_t address; uint32_t length; uint16_t flags, next; };
@@ -41,6 +46,28 @@ inline uint32_t mmioRead32(uintptr_t address) {
     return value;
 }
 
+// The pencil of the pointer: held with Option (a bit for each of the two keys); its pose stays from one stroke to the next.
+struct PointerPencil {
+    uint8_t held = 0;
+    uint32_t pressure = 2048, altitude = 6000, azimuth = 13500;   // half the full force, 60 degrees, from the lower right
+    // Whether the key was the pencil's own.
+    bool key(uint16_t code, bool down) {
+        if (code == kKeyLeftAlt || code == kKeyRightAlt) {
+            const uint8_t bit = code == kKeyLeftAlt ? 1 : 2;
+            held = down ? held | bit : held & ~bit;
+            return false;
+        }
+        if (!held) return false;
+        if (code >= kKeyOne && code <= kKeyZero) {if (down) pressure = (code - kKeyOne + 1) * 4095 / 10;}
+        else if (code == kKeyMinus) {if (down) altitude = altitude > 1500 ? altitude - 1000 : 500;}
+        else if (code == kKeyEqual) {if (down) altitude = altitude < 8000 ? altitude + 1000 : 9000;}
+        else if (code == kKeyComma) {if (down) azimuth = (azimuth + 34500) % 36000;}
+        else if (code == kKeyPeriod) {if (down) azimuth = (azimuth + 1500) % 36000;}
+        else return false;
+        return true;
+    }
+} pointerPencil;
+
 struct Device {
     IOMemoryMap *mapping = nullptr;
     uintptr_t registers = 0;
@@ -48,7 +75,7 @@ struct Device {
     uint16_t available = 0, used = 0;
     uint32_t maxX = 0x7fff, maxY = 0x7fff;
     uint32_t x = 0, y = 0;
-    bool button = false, touching = false;
+    bool button = false, touching = false, drawing = false;
 
     // Plain loads and stores only: under HVF, QEMU emulates a register access from the fault syndrome, which a load
     // with writeback or a pair does not carry (it aborts on "isv"), and the compiler may emit those for volatile accesses.
@@ -117,6 +144,11 @@ struct Device {
         native_virtio_input_touches = native_virtio_input_touches + 1;
         native_touch_published();
     }
+    void draw(bool tip) {
+        native_pencil_sample((uint32_t)((uint64_t)(x > maxX ? maxX : x) * 0x7fff / maxX), (uint32_t)((uint64_t)(y > maxY ? maxY : y) * 0x7fff / maxY),
+                             pointerPencil.pressure, pointerPencil.altitude, pointerPencil.azimuth, tip ? 5 : 0);
+        drawing = tip;
+    }
     void handle(const Event &event) {
         native_virtio_input_events = native_virtio_input_events + 1;
         if (event.type == kEvAbs && event.code == kAbsX) x = event.value;
@@ -125,7 +157,12 @@ struct Device {
         else if (event.type == kEvKey && (event.code == kKeyHome || event.code == kKeyF1)) {
             native_virtio_input_keys = native_virtio_input_keys + 1;
             if (event.value == 1 && !native_hid_input_command) native_hid_input_command = 1;   // NativeHidInput presses and releases
+        } else if (event.type == kEvKey) {
+            native_virtio_input_keys = native_virtio_input_keys + 1;
+            if (event.value < 2 && !pointerPencil.key(event.code, event.value != 0)) native_keyboard_key(event.code, event.value != 0);   // 2: a repeat
         } else if (event.type == kEvSyn) {
+            // A stroke that began with one tool ends with it, whatever Option does meanwhile.
+            if (drawing || (button && !touching && pointerPencil.held)) {draw(button); return;}
             // A touch moves while the button is down, and ends once when it comes up.
             if (button || touching) publish();
             touching = button;

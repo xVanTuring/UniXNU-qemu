@@ -403,6 +403,15 @@ static void encode(Encoding &e, uint32_t op, const unsigned char *body, uint32_t
         bind(e, b, nil, 0, nil, b.value ? object<id<MTLSamplerState>>(b.value, "sampler") : nil, 2);
         break;
     }
+    case QC_SAMPLER_LOD: {
+        const QCSamplerLod &b = take<QCSamplerLod>(body, bytes);
+        id<MTLSamplerState> sampler = object<id<MTLSamplerState>>(b.value, "sampler");
+        if (b.stage ? !e.render : !e.compute) refuse("sampler outside its encoder");
+        if (b.stage == 0) [e.compute setSamplerState:sampler lodMinClamp:b.lodMin lodMaxClamp:b.lodMax atIndex:(NSUInteger)b.index];
+        else if (b.stage == 1) [e.render setVertexSamplerState:sampler lodMinClamp:b.lodMin lodMaxClamp:b.lodMax atIndex:(NSUInteger)b.index];
+        else [e.render setFragmentSamplerState:sampler lodMinClamp:b.lodMin lodMaxClamp:b.lodMax atIndex:(NSUInteger)b.index];
+        break;
+    }
     case QC_COMPUTE_PIPELINE:
         if (!e.compute) refuse("pipeline outside a compute encoder");
         [e.compute setComputePipelineState:object<id<MTLComputePipelineState>>(take<uint64_t>(body, bytes), "compute pipeline")];
@@ -874,11 +883,11 @@ static void handle(uint32_t op, const std::vector<unsigned char> &in, Out &out) 
             return p;
         };
         NSString *name = [NSString stringWithUTF8String:(const char *)take(f.nameBytes)];
-        if (gVerbose) note("  function %s in %s, %llu constants", name.UTF8String, owner.label.UTF8String ?: "?", f.constants);
+        if (gVerbose) note("  function %s in %s, %lld constants", name.UTF8String, owner.label.UTF8String ?: "?", (long long)f.constants);
         id<MTLFunction> function = nil;
         NSError *error = nil;
         NSMutableString *constants = [NSMutableString string];   // for a refusal's text
-        if (!f.constants) function = [owner newFunctionWithName:name];
+        if (f.constants == QM_NONE) function = [owner newFunctionWithName:name];
         else {
             MTLFunctionConstantValues *values = [MTLFunctionConstantValues new];
             for (uint64_t i = 0; i < f.constants; i++) {
