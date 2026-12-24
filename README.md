@@ -1,6 +1,6 @@
 # UniXNU-qemu
 
-> **Work in progress.** iPadOS 17 boots to its home screen and Settings; see [State](#state) for what works and what does not yet.
+> **Work in progress.** iPadOS 17 runs on four CPUs and draws on the Mac's GPU, with an Apple Pencil, a keyboard, cameras and a network; see [State](#state) for what works and what does not yet.
 
 Device repository for the QEMU AArch64 `virt` machine, laid out like [UniXNU-sheng](https://github.com/UniXNU/UniXNU-sheng). QEMU stands in for a tablet: the kernel, DarwinBoot and UniXNU are the same as on the boards, so they can be brought up here before a device is at hand. The kernel configuration is kept the same as `pipa_defconfig` of [UniXNU-pipa](https://github.com/xVanTuring/UniXNU-pipa).
 
@@ -13,7 +13,7 @@ What QEMU replaces:
 | Board device tree (`make-<board>-adt.py`) | `make-qemu-adt.py`, around UniXNU's `scripts/qemu-entry/make-dt.py` |
 | Board GIC, timer, panel | QEMU GICv3, the architected timer at 62.5 MHz, ramfb |
 
-What QEMU does not cover: the stock bootloader, the board firmware, UFS, touch, the panel and the GPU.
+What QEMU does not cover: the stock bootloader, the board firmware, UFS, the panel, and the drivers of a tablet's own GPU, touch controller, pen and cameras.
 
 ## Files
 
@@ -25,16 +25,21 @@ What QEMU does not cover: the stock bootloader, the board firmware, UFS, touch, 
 | `feeds.toml` | IOStorageFamily ([UniXNU#7](https://github.com/UniXNU/UniXNU/issues/7)) and dyld 1165.3 (for `audit-target-display-query.py`), which UniXNU's feeds do not list |
 | `scripts/make-qemu-adt.py` | Device tree: `make-dt.py` (GICv3, NVRAM proxy, memory window, SHA2-384, platform-only AMFI, root matching, the VirtIO MMIO windows of QEMU's own device tree, `vmm-present`) plus the platform seed and the iPad7,1 identity of the board trees; the UFS test nodes of `make-dt.py` are removed |
 | `scripts/build-darwinboot-efi.py` | DarwinBoot as a standalone driver image |
-| `scripts/run-qemu.py` | Stage the ESP, boot, keep the serial log and take screenshots; `--native-user` boots UniXNU's static test process from mockfs, `--os-root` attaches the OS and SystemOS images and adds the VirtIO tablet and keyboard, `--accel hvf` runs on this Mac's CPU, `--screen` sets the screen size (default 1376x1024), `--smp N` sets the CPUs (4 for `--os-root` under HVF), `--shared-window MIB` adds memory shared with this Mac, `--metal` gives the guest the Mac's GPU (`--metal-clients`, `--metal-verbose`); a cocoa window scales the screen to its size |
+| `scripts/run-qemu.py` | Stage the ESP, boot, keep the serial log and take screenshots; `--native-user` boots UniXNU's static test process from mockfs, `--os-root` attaches the OS and SystemOS images and adds the VirtIO tablet and keyboard, `--accel hvf` runs on this Mac's CPU, `--screen` sets the screen size (default 2736x2048, two pixels to a point, `--scale`), `--smp N` sets the CPUs (4 for `--os-root` under HVF), `--shared-window MIB` adds memory shared with this Mac, `--metal` gives the guest the Mac's GPU (`--metal-clients`, `--metal-verbose`), `--net` a network card, `--camera` pictures for its cameras, `--agent` a way to talk to its helper, `--no-keyboard` takes the hardware keyboard away |
+| `package/QemuWindow` | Loaded into QEMU with `--display cocoa`: fits the window to this Mac's screen whenever the guest's screen changes its shape, until the user resizes it |
 | `package/SharedWindow.cpp`, `scripts/guest-ram.py` | The memory window of `--shared-window`: guest physical memory after the 6 GiB, which QEMU maps from `RUN_DIR/shared.bin` and the kernel does not manage. The kernel finds it through the fw_cfg item `opt/org.unixnu/shared-window`, maps it write-back cacheable and answers a mailbox at its start every 1 ms; `guest-ram.py` checks both directions and times the round trip. The first step of a Metal device whose work runs on this Mac |
-| `package/QemuMetal`, `scripts/build-qemu-metal.py` | A Metal device whose work runs on this Mac's GPU (see [Metal](#metal)): `QemuMetalRemote.cpp` implements the Metal frontend's bridge ABI over the window under UniXNU's frontend, `QemuMetalHost.mm` (`qemu-metal-host`) executes it with this Mac's Metal, `QemuMetalAccelerator.cpp` and `QemuMetalPublish.cpp` publish the accelerator and the per-process grants in the kernel, `QemuMetalPlugin.mm` is the plugin bundle the original discovery loads, `QemuMetalLibraries.mm` and `QemuMetalGaps.mm` add what the frontend lacks, `QemuMetalCheck.mm` compares this Mac's CARenderer on the device with the Mac's own |
-| `scripts/qemu-input.py` | Taps, swipes, Home and screenshots in a running `run-qemu.py` guest through its QMP socket (the VirtIO tablet and keyboard) |
+| `package/QemuMetal`, `scripts/build-qemu-metal.py` | A Metal device whose work runs on this Mac's GPU (see [Metal](#metal)): `QemuMetalRemote.cpp` implements the Metal frontend's bridge ABI over the window under UniXNU's frontend, `QemuMetalHost.mm` (`qemu-metal-host`) executes it with this Mac's Metal, `QemuMetalAccelerator.cpp` and `QemuMetalPublish.cpp` publish the accelerator and the per-process grants in the kernel, `QemuMetalPlugin.mm` is the plugin bundle the original discovery loads, `QemuMetalLibraries.mm` and `QemuMetalGaps.mm` add what the frontend lacks and log a crash of a process with a device, `QemuMetalCheck.mm` compares this Mac's CARenderer on the device with the Mac's own |
+| `scripts/qemu-input.py` | Taps, swipes, Home, keys, typed text and screenshots in a running `run-qemu.py` guest through its QMP socket (the VirtIO tablet and keyboard) |
+| `package/HidDevices.cpp`, `scripts/qemu-pencil.py`, `scripts/check-pencil.py`, `package/PencilTest` | The Apple Pencil and the hardware keyboard (see [Pencil and keyboard](#pencil-and-keyboard)): two HID devices under the original IOHIDEventDriver, a tool that draws strokes with force, altitude and azimuth, an application that logs what UIKit gives it, and the check that compares the two |
+| `package/Camera`, `scripts/qemu-camera.py`, `package/CameraTest` | The cameras (see [Cameras](#cameras)): the camera extension in the guest, `CameraPlugin.m` which makes its two cameras the iPad's own, the program that supplies the pictures on this Mac, and a test application |
+| `package/VirtioNet.cpp`, `scripts/guest-page.py` | The network card (see [Network](#network)) as en0, and the page that answers on the closed network: what WebKit draws, transfer speed, `/layers`, `/cores` |
+| `package/GuestAgent`, `scripts/guest-agent.py` | A development helper in the guest, reached over the closed network (`--agent`): the system's log, files, preferences, crash reports, applications, device capabilities |
 | `package/QemuRamfbPkg`, `scripts/build-qemu-ramfb-efi.py` | A UEFI driver that `run-qemu.py` loads before DarwinBoot: it switches ramfb to the size of the fw_cfg item `opt/org.unixnu/ramfb-size` and makes it the only mode of every GOP instance, so UniXNU, DarwinBoot and the kernel use it. The firmware's ramfb driver offers 640x480, 800x600 and 1024x768 only |
 | `scripts/qemu-ps.py` | The guest's processes (PID, state, name) of a running `run-qemu.py`, read from the kernel's `allproc` through the QEMU monitor; `--value` reads kernel globals such as the display's counters, `--log` saves the kernel log |
 | `scripts/qemu_esp.py` | The ESP of a QEMU observation with UniXNU's `gdb-stop.py`: the payload with the kernel step's kernel and extra arguments |
 | `scripts/build-display-abi.py` | The inputs of UniXNU's `audit-mobile-graphics-legacy.py`: this board's kernel as the candidate and the original `IOMobileFramebufferLegacy` observed in QEMU |
 | `scripts/build-native-legacy-display.py`, `package/LegacyDisplayProbe.cpp`, `package/KeyStoreProbe.cpp`, `package/HidInputProbe.cpp` | The display archive: UniXNU-sheng's builder and probes reduced to NativeLegacyDisplay, its probe, NativeGOPPresenter, the AppleKeyStore stand-in (sheng's `KeyStoreProbe.cpp`, unchanged, and AppleKeyStoreState) and the HID device (sheng's `HidInputProbe.cpp`, unchanged, and ShengHidInput), without sheng's touch panel, CPU frequency, GPU power, log and reset objects |
-| `package/VirtioInput.cpp`, `package/TouchState.cpp` | QEMU's VirtIO tablet and keyboard as ShengHidInput's touch screen and Home button; the finger set ShengHidInput reports |
+| `package/VirtioInput.cpp`, `package/TouchState.cpp` | QEMU's VirtIO tablet and keyboard as the touch screen, the Home button, the pencil (Option held) and the keyboard; the finger set NativeHidInput reports |
 | `scripts/live-input.py` | Home, touches and screenshots through UniXNU's live HID mailbox under `gdb-stop.py`, without the VirtIO devices |
 | `scripts/trace-render.py` | Stops at sites of QuartzCore's render path in backboardd (UniXNU's `prepare-original-cpu-render-observer.py` plans) and records registers and memory |
 | `scripts/snapshot-ui-threads.py` | Stops the userland once, after some seconds or when a named process crashes, and reads the threads of the UI processes (saved user registers and frame records) |
@@ -102,11 +107,11 @@ python3 out/qemu/tree/scripts/run-qemu.py --os-root --accel hvf --display cocoa 
 python3 out/qemu/tree/scripts/qemu-ps.py          # in a second shell, while it runs
 ```
 
-`build-os-root.py` skips each step whose output exists. The first run boots the `qemu_defconfig` kernel in QEMU once (for the storage ABI), signs and checks the 1,483,785 blocks of the OS disk image and the 806,400 blocks of the SystemOS image, and attaches the OS image read-only for the time of the OS policy and the Data seed. The owner private key stays in `out/qemu/tree/build/verified-root-host/keys`; a new key needs new policies, a new kernel and payload. The Data seed and its volume UUID stay in `.cache/firmware/owner-data` of this repository; `qemu_root_defconfig` takes the UUID from the environment because every seed has its own. The seed is grown to 1 GiB: the userland fills 32 MiB within two minutes (backboardd then crashes with ENOSPC), and RamBlock accepts writes to a seed above 2 GiB only through sheng's UFS store. Pages are allocated as they are written; after 2.5 minutes about 260 MiB are.
+`build-os-root.py` skips each step whose output exists. The first run boots the `qemu_defconfig` kernel in QEMU once (for the storage ABI), signs and checks the 1,483,785 blocks of the OS disk image and the 806,400 blocks of the SystemOS image, and attaches the OS image read-only for the time of the OS policy and the Data seed. The owner private key stays in `out/qemu/tree/build/verified-root-host/keys`; a new key needs new policies, a new kernel and payload. The Data seed and its volume UUID stay in `.cache/firmware/owner-data` of this repository; `qemu_root_defconfig` takes the UUID from the environment because every seed has its own. The seed is grown to 1 GiB: the userland fills 32 MiB within two minutes (backboardd then crashes with ENOSPC), and RamBlock accepts writes to a seed above 2 GiB only through sheng's UFS store. Pages are allocated as they are written and never given back: after 2.5 minutes about 260 MiB are, after half an hour of use the whole GiB, which is the kernel zone of 4 KiB elements that a memory report then names as the largest.
 
 `--os-root` attaches the OS disk image read-only (without mounting it) and gives QEMU the raw device and the SystemOS image file as two VirtIO block devices. The kernel picks each disk's policy by its size and checks every block it reads, mounts the OS volume by its UUID and accepts it as the root, mounts SystemOS read-only as a union over `/`, mounts the Data ramdisk at `/private/var` and starts the original `/sbin/launchd`. `qemu-ps.py` shows the userland: under HVF after 2.5 minutes about 210 processes (logd, configd, securityd, lockdownd, usermanagerd, backboardd, SpringBoard and the rest of the system daemons). Memory is tight: the kernel manages the 4 GiB DarwinBoot window only, and about 17 MiB stay free. Without the display (an earlier state of `qemu_root_defconfig`) there were about 120 and no SpringBoard, and no panic in a 30-minute run.
 
-The display: under `offline-mobile-graphics-load=1` the kernel loads IOMobileGraphicsFamily, and the probe creates NativeLegacyDisplay, a subclass of the original `IOMobileFramebufferLegacy`, on the UEFI frame buffer (ramfb, 800x600) and publishes it under `/arm-io` as the system display. There is no Metal device, and QuartzCore's original CPU renderer draws the frames, which the display copies to the frame buffer. Under HVF the iPadOS welcome screen ("Hello" in turn in each language, with the status bar) appears between 105 and 120 seconds after the start.
+The display: under `offline-mobile-graphics-load=1` the kernel loads IOMobileGraphicsFamily, and the probe creates NativeLegacyDisplay, a subclass of the original `IOMobileFramebufferLegacy`, on the UEFI frame buffer (ramfb) and publishes it under `/arm-io` as the system display. Without `--metal` there is no Metal device, and QuartzCore's original CPU renderer draws the frames, which the display copies to the frame buffer. Under HVF the iPadOS welcome screen ("Hello" in turn in each language, with the status bar) appears between 105 and 120 seconds after the start.
 
 What it takes, found with `trace-render.py` and `snapshot-ui-threads.py`, in order from the screen backwards:
 
@@ -116,7 +121,7 @@ What it takes, found with `trace-render.py` and `snapshot-ui-threads.py`, in ord
 4. liveactivitiesd crashed at every start: `SessionSyncEngine`'s `Keybag.shared` force-unwraps the result of `MKBEventsRegister`, which is NULL without an AppleKeyStore service.
 5. sheng's display archive carries an AppleKeyStore stand-in (AppleKeyStoreState, started by `KeyStoreProbe.cpp` with `offline-key-events=1` and `aks=1`); this repository first left it out as sheng hardware code. With it, the chain completes.
 
-Input: `run-qemu.py --os-root` adds `virtio-tablet-device` and `virtio-keyboard-device`. `package/VirtioInput.cpp` starts both from the late probe and polls their event queues every 8 ms: in the QEMU window a left click and drag is a one-finger touch (the finger set of `TouchState.cpp`, which ShengHidInput reports to the original IOHIDEventDriver), Home or F1 is the Home button. Typing does not reach iPadOS yet: ShengHidInput's keyboard collection only sends Home. With it, Setup can be walked through by mouse (language, region, appearance). Register accesses are plain `ldr`/`str` in inline assembly: under HVF, QEMU cannot emulate a device access by a load with writeback or a pair and aborts (`Assertion failed: (isv)`), and the compiler emitted one for a volatile read.
+Input: `run-qemu.py --os-root` adds `virtio-tablet-device` and `virtio-keyboard-device`. `package/VirtioInput.cpp` starts both from the late probe and polls their event queues every 8 ms: in the QEMU window a left click and drag is a one-finger touch (the finger set of `TouchState.cpp`, which NativeHidInput reports to the original IOHIDEventDriver), Home or F1 is the Home button, and the other keys type ([Pencil and keyboard](#pencil-and-keyboard)). Register accesses are plain `ldr`/`str` in inline assembly: under HVF, QEMU cannot emulate a device access by a load with writeback or a pair and aborts (`Assertion failed: (isv)`), and the compiler emitted one for a volatile read.
 
 The display's counters:
 
@@ -138,6 +143,8 @@ Each missing piece stops the boot with its own panic:
 | Data | `tzinit[17] exited ... exit status 30` (EROFS) |
 | `vmm-present` | `watchdogd exited`, namespace 2 (SIGNAL) subcode 5 (SIGTRAP): without a VM, the original watchdogd traps when no watchdog service exists ([`check-watchdogd-branches.py`](../UniXNU/scripts/check-watchdogd-branches.py) of UniXNU) |
 
+sheng disables watchdogd with `sheng-disable-watchdogd=1` instead: its boot progress archive writes launchd's `disabled.plist` from the kernel. A copy written into the Data seed on this Mac does not work: launchd only takes the file from uid 0, and the seed's files belong to the user who made it.
+
 Gaps of a clean tree that this repository fills:
 
 - `audit-storage-interface.py` reads a candidate kernel, a live observation and the AES audit's metaclass layout, which no UniXNU script produces; `build-storage-abi.py` makes them (see its header).
@@ -150,7 +157,7 @@ Gaps of a clean tree that this repository fills:
 
 ### Metal
 
-The guest can render on this Mac's GPU. The render server's plugin (and that of each process `--metal-clients` names, by default the icon service) gets a Metal device whose objects live on this Mac: `qemu-metal-host` executes their work with the Mac's Metal, and both sides share a memory window (`--shared-window`, 2 GiB by default), one slot per process, so buffers are never copied and IOSurfaces only once each way. iPadOS's own shader libraries are compiled from their AIR slices on this Mac.
+The guest renders on this Mac's GPU. The render server's plugin, and that of each process `--metal-clients` names (by default the icon and wallpaper services, widgets, WebKit, the media server and the applications that draw with Metal themselves), gets a Metal device whose objects live on this Mac: `qemu-metal-host` executes their work with the Mac's Metal, and both sides share a memory window (`--shared-window`, 5 GiB by default, of which this Mac only fills what is used), one slot per process and at most twelve besides the render server's, so buffers are never copied and IOSurfaces only once each way. iPadOS's own shader libraries are compiled from their AIR slices on this Mac.
 
 ```sh
 cd out/qemu/tree && python3 scripts/build-qemu-metal.py check && python3 scripts/build-qemu-metal.py guest && cd ../../..
@@ -161,9 +168,42 @@ UNIXNU_QEMU_ACCEL=hvf ./unixnu build payload -D ../UniXNU-qemu --unique-chip-id 
 python3 out/qemu/tree/scripts/run-qemu.py --os-root --accel hvf --display cocoa --metal --seconds 3600
 ```
 
-`build-qemu-metal.py check` first compares this Mac's CARenderer on the device with the Mac's own device; `guest` builds the 4 KiB-signed plugin bundle, an owner trust cache with its CDHash and a Data seed that carries it (the kernel's addon mount, `gpu-addon=1`, presents it in `/System/Library/Extensions`). `RUN_DIR/metal-host.log` has the host's log and the guest's (the plugin's own lines, every selector the frontend lacks, refusals); `--metal-verbose` adds every request and command of the other processes.
+`build-qemu-metal.py check` first compares this Mac's CARenderer on the device with the Mac's own device; `guest` builds the 4 KiB-signed plugin bundle, an owner trust cache with its CDHash and a Data seed that carries it (the kernel's addon mount, `gpu-addon=1`, presents it in `/System/Library/Extensions`). `RUN_DIR/metal-host.log` has the host's log and the guest's (the plugin's own lines, every selector the frontend lacks, refusals); `--metal-verbose` adds every request and command of the other processes. A crash of a process with a device is there too, with the instruction and the frames.
 
-sheng disables watchdogd with `sheng-disable-watchdogd=1` instead: its boot progress archive writes launchd's `disabled.plist` from the kernel. A copy written into the Data seed on this Mac does not work: launchd only takes the file from uid 0, and the seed's files belong to the user who made it.
+There is no OpenGL ES: Apple's renderer over Metal starts on this device, but hands Metal its functions as a compiler's module in memory, which cannot go to the Mac. Photo Booth, which draws with it, quits.
+
+### System applications
+
+The kernel needs the patches of this port that are not in UniXNU yet: `native-non-cprotect-compat`, `zzyd-native-applications-union`, `zzye-native-launchd-jobs-owner` and `zzyf-native-union-volume-identity`. With `applications-union=1` the applications that iPadOS keeps in `/private/var/staged_system_apps`, and this board's own, appear in `/Applications`; the same mechanism puts the camera service into `/usr/libexec`, where launchd starts it for a job of its signed cache, and the camera plug-in into `/System/Library/MediaCapture`.
+
+### Pencil and keyboard
+
+In QEMU's window, holding Option makes the pointer the Apple Pencil; the digit keys set its force, minus and equals its altitude, comma and period its azimuth. `scripts/qemu-pencil.py` draws strokes in which all of them change, at 240 samples a second paced by the guest:
+
+```sh
+python3 out/qemu/tree/scripts/qemu-pencil.py 300,300,900,300,p=0.05:1,alt=90:20,s=1
+python3 out/qemu/tree/scripts/check-pencil.py        # needs --agent; the screen must be unlocked
+```
+
+`check-pencil.py` draws known strokes in PencilTest and compares them with what UIKit reported to it: type, position (0.70 points at most), force (0.007 of the full force), altitude (0.07 degrees), azimuth (0.33 degrees), number of samples and rate.
+
+The keyboard is a HID keyboard; `--no-keyboard` leaves it out, and iPadOS shows its own on the screen.
+
+### Network
+
+`--net local` is closed: QEMU gives the guest an address, and only the test page answers, at `http://10.0.2.100/`. `--net user` lets the guest reach the internet through this Mac, with this Mac's address. The card is en0 of a wired connection in either case.
+
+### Cameras
+
+The iPad's back and front camera show what `--camera BACK[,FRONT]` names: a picture, a film, which repeats, or `mac` for this Mac's camera, which macOS asks permission for and which only runs while the guest uses it. Without a source they show a test picture; `scripts/qemu-camera.py` changes the sources of a running guest.
+
+```sh
+python3 out/qemu/tree/scripts/run-qemu.py --os-root --accel hvf --display cocoa --metal --camera film.mov,face.jpg --seconds 3600
+```
+
+`package/Camera/Camera.m` is a camera extension (CoreMediaIO) in the guest. mediaserverd would list its cameras as external ones, which Camera ignores, so it gets a table of cameras of its own that names them as the built-in wide-angle cameras, a driver object by the name it looks for, and a plug-in that keeps the two devices known until the extension has reported. The device tree has the hardware model (J120AP), the camera nodes and the interface properties of the original J120 tree: AVFoundation and MobileGestalt answer from them what the device can do.
+
+Camera switches between the two, zooms and saves photos (JPEG) to Photos. Films are recorded without pictures: the guest has no video encoder, as those of iPadOS need the encoder of an iPad's chip.
 
 ## State
 
@@ -182,17 +222,24 @@ sheng disables watchdogd with `sheng-disable-watchdogd=1` instead: its boot prog
 | System daemons | about 120 processes, no panic in a 30-minute run |
 | Frame buffer display (NativeLegacyDisplay) | registered as the system display; backboardd opens it |
 | AppleKeyStore stand-in (AppleKeyStoreState) | liveactivitiesd, chronod and SpringBoard finish starting |
-| CPU-rendered screen | the iPadOS welcome screen, about 2 minutes after the start under HVF |
+| CPU-rendered screen (without `--metal`) | the iPadOS welcome screen, about 2 minutes after the start under HVF |
 | Idle sleep | kept off by SpringBoard preferences in the Data seed; without them the system sleeps and ArmCpu panics (`unsupported quiesce`) |
-| Touch (QEMU tablet), Home (Home or F1) | works: Setup is walked through by mouse |
-| Typing | not yet |
-| Screen size | 1376x1024 (`run-qemu.py --screen`); the window scales it. Widths that are not a multiple of 16 slant the picture (1366: 2-3 bytes per row); switching after the kernel has started is not possible (`PE_state` is read-only after boot) |
+| Touch (QEMU tablet), Home (Home or F1) | works |
+| Apple Pencil | works: force, altitude and azimuth reach UIKit and PencilKit (`check-pencil.py`) |
+| Typing | works, with the hardware keyboard or the one on the screen |
+| Screen size | 2736x2048 at two pixels to a point, the nearest size to the 12.9-inch iPad Pro's 2732x2048 whose rows are a multiple of 64 bytes (`run-qemu.py --screen`); the window scales it. Switching after the kernel has started is not possible (`PE_state` is read-only after boot) |
 | Vnodes | `kern.maxvnodes` 66560 in the device tree; the BCM2837 configuration's 1024 made the kernel kill apps, backboardd and SpringBoard |
-| Setup | skipped (`unixnu build payload --skip-setup`): lockdownd waits without a timeout on a MIG request (1203) whose server, presumably fairplayd, does not run without FairPlay's kernel extension, and Setup waits on it through profiled |
-| Settings, icons | without `--metal` Settings stays white: iconservicesagent crashes in CoreImage (no Metal, then a NULL EAGL context) and IconServices retries. With it Settings opens and lists everything, but most row icons lack their symbol: one step of Core Image's symbol rendering (a 20x39 BGRA mask into the 21x40 half-float texture the blur reads) never reaches the GPU |
-| Metal on this Mac's GPU (`--metal`) | backboardd composites the system UI on the Mac's GPU (the Dock's material, the home and lock screens; thousands of draws, no refusal); iconservicesagent draws through Core Image's precompiled kernels in a slot of its own. This Mac's CARenderer on the device matches the Mac's own picture (2 of 65536 pixels differ by at most 9) |
-| CPUs | four (`--smp`). Measured on an M3 Max with `--metal`, no window: lock screen after 43 s (48 s with one CPU); a page swipe draws 41-67 frames in 1.5 s with either; opening Settings draws 139 frames in 4.2 s against 72 |
-| Safari | quits at start: SafariShared reads a built-in list from a missing URL; the App cryptex (AppOS) is not mounted |
+| Setup | skipped (`unixnu build payload --skip-setup`) |
+| FairPlay | its daemon cannot run without the kernel extension, and what asks it waited for ever (lockdownd, accountsd, Notes); the Data seed disables the daemon, and they go on without it |
+| Icons, wallpaper, widgets | drawn as on an iPad, by Core Image, CollectionsPoster and WidgetRenderer on the Mac's GPU. The News and Weather widgets have no data without the internet |
+| System applications | 33 open and stay open; Measure needs motion sensors and Photo Booth OpenGL ES, and both quit |
+| Metal on this Mac's GPU (`--metal`) | composites the whole interface and draws for up to twelve other processes. Measured on an M3 Max at 2736x2048, no window: 50-57 frames a second while a finger swipes through the home screen or Settings, 60 while they settle. This Mac's CARenderer on the device matches the Mac's own picture (2 of 65536 pixels differ by at most 9) |
+| CPUs | four (`--smp`). JavaScript workers on `http://10.0.2.100/cores` compute 2.00, 2.90 and 3.91 times as much on two, three and four CPUs as on one |
+| Safari | works, with WebKit's GPU process on the Mac's GPU: text, images, canvas, WebGL, layers at 59 frames a second |
+| Network (`--net`) | works; 70 MiB/s from the closed network |
+| Cameras (`--camera`) | Camera and other applications see a back and a front camera, 1920x1080 at 30 frames a second; photos arrive in Photos; recorded films have no pictures |
+| Memory | the kernel manages 4 GiB, of which the Data ramdisk takes up to 1 GiB; what is written there is lost when QEMU stops |
+| Not there | sound, microphone, Bluetooth, motion sensors, location, video encoding, OpenGL ES, FairPlay; the battery shows as nearly empty |
 | Memory shared with the Mac | `--shared-window 512` under HVF: 20 rounds of 4 MiB each way correct, round trip 0.3-1.4 ms (the kernel polls every 1 ms), the kernel reads and writes 8 MiB in 0.31 ms. Sharing all of the guest's memory instead (a file backing for the 6 GiB) stopped the userland at launchd, spinning, while the Mac wrote the file at about 26 MB/s |
 
 ## License
