@@ -242,7 +242,7 @@ def camera():
          '-framework', 'CoreVideo', '-framework', 'CoreFoundation', '-framework', 'IOKit', '-framework', 'Accelerate', '-framework', 'Foundation',
          f'-Wl,-sectcreate,__TEXT,__info_plist,{information}', '-o', executable])
     entitlements.write_bytes(plistlib.dumps({'platform-application': True, 'com.apple.private.security.no-container': True,
-                                             'com.apple.private.security.no-sandbox': True}))
+                                             'com.apple.private.security.no-sandbox': True, 'com.apple.private.memorystatus': True}))
     run(['codesign', '--force', '--sign', '-', '--pagesize', '4096', '--identifier', 'tech.xvanturing.camera', '--entitlements', entitlements, executable])
     detail = subprocess.run(['codesign', '--display', '--verbose=4', executable], capture_output=True, text=True, check=True).stderr
     return re.search(r'^CDHash=([a-f0-9]{40})$', detail, re.M)[1]

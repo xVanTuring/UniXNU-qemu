@@ -13,6 +13,10 @@
 #import <ImageIO/ImageIO.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
+#include <sys/mman.h>
+#include <unistd.h>
+#include <array>
+#include <initializer_list>
 #include <cstdio>
 #include <cstdlib>
 #include <set>
@@ -207,6 +211,26 @@ int main(int argc, char **argv) {
             bool right = pipeline != nil;
             for (uint32_t i = 0; right && i < 256; i++) right = words[i] == i * 3 + 7;
             if (!right) {std::printf("FAIL the kernel from source: %s\n", error.localizedDescription.UTF8String ?: "wrong values"); return 1;}
+        }
+        // Textures filled from memory that ends with the last row's pixels, before a page that cannot be read: plain, and in blocks. What comes
+        // back is what went in, and the bytes between the rows stay the caller's.
+        for (const auto &[format, width, height, row, rowBytes, rows] : std::initializer_list<std::array<NSUInteger, 6>>{
+                 {MTLPixelFormatRG8Unorm, 10, 240, 32, 20, 240}, {MTLPixelFormatASTC_4x4_LDR, 16, 16, 80, 64, 4}, {MTLPixelFormatBGRA8Unorm, 64, 3, 256, 256, 3}}) {
+            const size_t page = (size_t)getpagesize(), length = row * (rows - 1) + rowBytes;
+            uint8_t *memory = (uint8_t *)mmap(nullptr, 2 * page, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0), *at = memory + page - length;
+            mprotect(memory + page, page, PROT_NONE);
+            for (size_t i = 0; i < length; i++) at[i] = (uint8_t)(i * 7 + i / 251);
+            const std::vector<uint8_t> sent(at, at + length);
+            MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:(MTLPixelFormat)format width:width height:height mipmapped:NO];
+            d.storageMode = MTLStorageModeShared;
+            id<MTLTexture> texture = [remote newTextureWithDescriptor:d];
+            [texture replaceRegion:MTLRegionMake2D(0, 0, width, height) mipmapLevel:0 withBytes:at bytesPerRow:row];
+            memset(at, 0xa5, length);
+            [texture getBytes:at bytesPerRow:row fromRegion:MTLRegionMake2D(0, 0, width, height) mipmapLevel:0];
+            bool right = texture != nil;
+            for (size_t i = 0; right && i < length; i++) right = at[i] == (i % row < rowBytes ? sent[i] : 0xa5);
+            munmap(memory, 2 * page);
+            if (!right) {std::printf("FAIL the bytes of a texture of format %lu\n", (unsigned long)format); return 1;}
         }
         // A query this Mac's device does not answer is refused as unknown, and the host keeps serving.
         uint64_t unknown = 0;

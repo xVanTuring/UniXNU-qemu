@@ -338,10 +338,16 @@ static uint64_t nanoseconds(void) {
 // about the application, and this program has no part in that service's list.
 static long authorized(id self, SEL _cmd) {return 3;}
 
+extern int memorystatus_control(uint32_t command, int32_t pid, uint32_t flags, void *buffer, size_t size);
+
 int main(void) {
     @autoreleasepool {
         gLog = os_log_create("tech.xvanturing.camera", "service");
         os_log(gLog, "camera service as %{public}@", NSBundle.mainBundle.bundleIdentifier);
+        // The job has the memory limit of the small service whose place this one takes, less than the pictures in flight need.
+        const struct {int32_t active; uint32_t activeKind; int32_t inactive; uint32_t inactiveKind;} limits = {150, 0, 150, 0}; // MiB
+        if (memorystatus_control(7 /* MEMORYSTATUS_CMD_SET_MEMLIMIT_PROPERTIES */, getpid(), 0, (void *)&limits, sizeof limits))
+            os_log_error(gLog, "memory limit: %{public}s", strerror(errno));
         // The job's own service, only a way to start it: every message is ignored.
         xpc_connection_t service = machService("com.apple.continuitycaptured", dispatch_get_main_queue(), 1 /* listener */);
         xpc_connection_set_event_handler(service, ^(xpc_object_t peer) {

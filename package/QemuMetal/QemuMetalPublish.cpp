@@ -57,6 +57,9 @@ void native_qemu_metal_publish(void)
     if (!accelerator || !accelerator->init()) {OSSafeReleaseNULL(accelerator); native_qemu_metal_status = kIOReturnNoMemory; return;}
     // The keys the original _MTLRegisterDevices reads; the bundle exists through the addon mount (zzy-native-gpu-addon-mount.patch).
     accelerator->setProperty("MetalPluginName", "QemuMetal");
+    // No IOGLESBundleName: Apple's OpenGL ES over Metal (AppleMetalGLRenderer) starts on this device, but it makes its functions with
+    // newFunctionWithGLESIR:, whose argument is a compiler's module in memory, which cannot go to the Mac. Without the name a program is told
+    // that there is no OpenGL ES, and mediaserverd uses Metal.
     accelerator->setProperty("MetalPluginClassName", "QemuMetalDevice");
     // The one process whose open of the accelerator and its client the kernel grants in place of the sandbox verdict
     // (zzw-native-adreno-sandbox-grant.patch): the render server.

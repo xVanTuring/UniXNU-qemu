@@ -137,8 +137,13 @@ const uint32_t *deviceLimits(id, SEL) {
     return table;
 }
 }
+// The base class makes no queue from a descriptor. The number of command buffers one asks for the Mac's queue need not know.
+static id queueWithDescriptor(id self, SEL, id) __attribute__((ns_returns_retained));
+static id queueWithDescriptor(id self, SEL, id) {return [(id<MTLDevice>)self newCommandQueue];}
+
 extern "C" void qemu_metal_give_limits(Class device) {
     class_replaceMethod(device, sel_registerName("limits"), (IMP)deviceLimits, "^I16@0:8");
+    class_replaceMethod(device, sel_registerName("newCommandQueueWithDescriptor:"), (IMP)queueWithDescriptor, "@24@0:8@16");
 }
 
 extern "C" void qemu_metal_trace_base(Class device) {
@@ -161,11 +166,24 @@ extern "C" void qemu_metal_trace_base(Class device) {
 // A crash of a process with a device, into the Mac's log: the report the OS writes stays in the guest. Each frame is its image and the
 // offset in it, with the nearest exported name; the process then ends as it would have.
 namespace {
-void crashed(int number, siginfo_t *info, void *) {
+void crashed(int number, siginfo_t *info, void *context) {
     signal(number, SIG_DFL);
     void *frames[48];
     const int count = backtrace(frames, 48);
     qemu_metal_log("crash: signal %d at %p in %s", number, info ? info->si_addr : nullptr, getprogname());
+    // Where it was, for the frames may not say: the program counter, the caller and the first arguments.
+    if (const auto *state = context ? static_cast<ucontext_t *>(context)->uc_mcontext : nullptr) {
+        const uint64_t places[] = {__darwin_arm_thread_state64_get_pc(state->__ss), __darwin_arm_thread_state64_get_lr(state->__ss)};
+        for (uint64_t place : places) {
+            Dl_info image = {};
+            const bool known = dladdr(reinterpret_cast<void *>(place & 0xfffffffffull), &image) && image.dli_fname;
+            const char *leaf = known ? strrchr(image.dli_fname, '/') : nullptr;
+            qemu_metal_log("  at %#llx %s %s+0x%llx", (unsigned long long)place, leaf ? leaf + 1 : "?", known && image.dli_sname ? image.dli_sname : "?",
+                           known && image.dli_saddr ? (unsigned long long)((place & 0xfffffffffull) - reinterpret_cast<uint64_t>(image.dli_saddr)) : 0ull);
+        }
+        const uint64_t *x = state->__ss.__x;
+        qemu_metal_log("  x0 %#llx %#llx %#llx %#llx, x4 %#llx, x8 %#llx", x[0], x[1], x[2], x[3], x[4], x[8]);
+    }
     for (int i = 0; i < count; i++) {
         Dl_info image = {};
         if (!dladdr(frames[i], &image) || !image.dli_fname) {qemu_metal_log("  #%d %p", i, frames[i]); continue;}

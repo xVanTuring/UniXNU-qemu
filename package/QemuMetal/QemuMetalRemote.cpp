@@ -593,6 +593,52 @@ extern "C" void qemu_metal_complete_frontend(void *device) {
                         "@32@0:8@16^@24");
 }
 
+// How a region's bytes lie in memory. The frontend counts whole rows of bytes_per_row, one for each row of pixels; Metal reads and writes only
+// the bytes that hold pixels: nothing after the last row's, which may be the end of the caller's memory (Photos' thumbnails), nothing between
+// two rows, and a block-compressed format has one row for each row of blocks.
+namespace {
+struct RegionBytes {
+    uint64_t row = 0, rows = 0, images = 0, perRow = 0, perImage = 0, length = 0; // row 0: the format is not known, length is the frontend's
+    template <class Copy> void each(Copy copy) const {
+        if (!row) {copy(0, length); return;}
+        for (uint64_t z = 0; z < images; z++) {
+            if (row == perRow) {copy(z * perImage, row * rows); continue;}
+            for (uint64_t y = 0; y < rows; y++) copy(z * perImage + y * perRow, row);
+        }
+    }
+};
+struct TexelBlock {unsigned bytes, width, height;};
+TexelBlock texelBlock(uint64_t format) {
+    static const uint8_t astc[15][2] = {{4, 4}, {5, 4}, {5, 5}, {6, 5}, {6, 6}, {0, 0}, {8, 5}, {8, 6}, {8, 8}, {10, 5}, {10, 6}, {10, 8}, {10, 10}, {12, 10}, {12, 12}};
+    for (uint64_t first : {186, 204, 222}) // sRGB, LDR, HDR
+        if (format >= first && format < first + 15 && astc[format - first][0]) return {16, astc[format - first][0], astc[format - first][1]};
+    switch (format) {
+    case 1: case 10: case 11: case 12: case 13: case 14: case 253: return {1, 1, 1};
+    case 20: case 22: case 23: case 24: case 25: case 30: case 31: case 32: case 33: case 34: case 40: case 41: case 42: case 43: case 250: return {2, 1, 1};
+    case 53: case 54: case 55: case 60: case 62: case 63: case 64: case 65: case 70: case 71: case 72: case 73: case 74: case 80: case 81:
+    case 90: case 91: case 92: case 93: case 94: case 252: case 554: case 555: return {4, 1, 1};
+    case 103: case 104: case 105: case 110: case 112: case 113: case 114: case 115: case 552: case 553: return {8, 1, 1};
+    case 123: case 124: case 125: return {16, 1, 1};
+    case 130: case 131: case 140: case 141: case 170: case 172: case 180: case 181: case 182: case 183: return {8, 4, 4};    // BC1, BC4, EAC R, ETC2 RGB
+    case 132: case 133: case 134: case 135: case 142: case 143: case 150: case 151: case 152: case 153: case 174: case 176: case 178: case 179:
+        return {16, 4, 4};
+    default: return {};
+    }
+}
+RegionBytes regionBytes(const NmbTexture *texture, const uint64_t region[6], uint64_t perRow, uint64_t perImage, uint64_t length) {
+    const TexelBlock block = texelBlock(texture->descriptor.format);
+    RegionBytes out;
+    out.length = length;
+    if (!block.bytes || !region[3] || !region[4] || !region[5]) return out;
+    const uint64_t row = (region[3] + block.width - 1) / block.width * block.bytes, rows = (region[4] + block.height - 1) / block.height;
+    if ((rows > 1 && perRow < row) || (region[5] > 1 && perImage < perRow * (rows - 1) + row)) return out;
+    const uint64_t exact = (region[5] - 1) * perImage + (rows - 1) * perRow + row;
+    if (exact > length && rows * region[5] > 1) return out;
+    out = {row, rows, region[5], perRow, perImage, exact};
+    return out;
+}
+}
+
 extern "C" {
 const char *nmb_last_error(void) {return tError.c_str();}
 const void *nmb_fixture_air(size_t *length) {if (length) *length = 0; return nullptr;}
@@ -836,9 +882,11 @@ void nmb_texture_describe(const NmbTexture *texture, struct NmbTextureDescriptor
 bool nmb_texture_replace(NmbTexture *texture, const uint64_t region[6], uint64_t level, uint64_t slice, const void *bytes, uint64_t bytes_per_row,
                          uint64_t bytes_per_image, uint64_t length) {
     if (!texture || !bytes || !length) return fail("no texture or bytes");
+    const RegionBytes layout = regionBytes(texture, region, bytes_per_row, bytes_per_image, length);
+    length = layout.length;
     Staging staging(length);
     if (!staging.offset) return fail("the window is full");
-    memcpy(staging.data(), bytes, length);
+    layout.each([&](uint64_t at, uint64_t n) {memcpy((char *)staging.data() + at, (const char *)bytes + at, n);});
     // A texture over shadowed memory: the CPU's bytes there are what the next command buffer copies in, so the Mac writes the shadow and the
     // shadow goes back out whole.
     if (texture->import) copyIn(texture->import);
@@ -852,6 +900,8 @@ bool nmb_texture_replace(NmbTexture *texture, const uint64_t region[6], uint64_t
 bool nmb_texture_get_bytes(const NmbTexture *texture, void *bytes, uint64_t bytes_per_row, uint64_t bytes_per_image, uint64_t length,
                            const uint64_t region[6], uint64_t level, uint64_t slice) {
     if (!texture || !bytes || !length) return fail("no texture or bytes");
+    const RegionBytes layout = regionBytes(texture, region, bytes_per_row, bytes_per_image, length);
+    length = layout.length;
     Staging staging(length);
     if (!staging.offset) return fail("the window is full");
     if (texture->import) copyIn(texture->import);
@@ -859,7 +909,7 @@ bool nmb_texture_get_bytes(const NmbTexture *texture, void *bytes, uint64_t byte
     memcpy(request.region, region, 48);
     Reply reply;
     if (!call(QM_TEXTURE_GET_BYTES, request, reply)) return false;
-    memcpy(bytes, staging.data(), length);
+    layout.each([&](uint64_t at, uint64_t n) {memcpy((char *)bytes + at, (const char *)staging.data() + at, n);});
     return true;
 }
 
