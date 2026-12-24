@@ -87,7 +87,10 @@ constexpr int32_t kMaximumForce = 1000;
 constexpr unsigned kData = 16, kChildren = 24, kOrientation = 64, kPolarBytes = 76;
 constexpr uint32_t kPolar = 1;
 uintptr_t originalDispatch;
-int32_t altitude, azimuth;        // IOFixed degrees of the report being handled: the driver dispatches inside handleReport
+// The angles of the report being handled (the driver dispatches inside handleReport), as UIKit reads them: IOFixed radians, the altitude's from
+// upright (altitudeAngle is pi/2 less it) and the azimuth's counterclockwise. PencilTest showed both.
+int32_t altitude, azimuth;
+int32_t radians(int32_t hundredths) {return (int32_t)((int64_t)hundredths * 65536 * 314159265 / (18000LL * 100000000));}
 
 template <typename R, typename... A> R call(void *object, unsigned slot, A... args) {
     return reinterpret_cast<R (*)(void *, A...)>((*reinterpret_cast<uintptr_t **>(object))[slot])(object, args...);
@@ -243,8 +246,8 @@ public:
         const uint16_t x = min(s.x, (uint16_t)0x7fff), y = min(s.y, (uint16_t)0x7fff), p = tip ? min(s.pressure, (uint16_t)4095) : 0;
         const uint8_t bytes[8] = {7, (uint8_t)(tip ? 1 | ((s.flags & kBarrel) ? 2 : 0) | 4 : 0), (uint8_t)x, (uint8_t)(x >> 8),
                                   (uint8_t)y, (uint8_t)(y >> 8), (uint8_t)p, (uint8_t)(p >> 8)};
-        event::altitude = (int32_t)((int64_t)min(s.altitude, (uint16_t)9000) * 65536 / 100);
-        event::azimuth = (int32_t)((int64_t)(s.azimuth % 36000) * 65536 / 100);
+        event::altitude = event::radians(9000 - min(s.altitude, (uint16_t)9000));
+        event::azimuth = event::radians((36000 - s.azimuth % 36000) % 36000);
         if (report(bytes, sizeof bytes) == kIOReturnSuccess) native_pencil_reports = native_pencil_reports + 1;
         else native_pencil_refused = native_pencil_refused + 1;
     }
