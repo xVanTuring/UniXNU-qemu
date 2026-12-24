@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
 """Talk to the development helper of the guest that run-qemu.py --net local --agent is running (package/GuestAgent/GuestAgent.m).
 
-  guest-agent.py [--run RUN_DIR] log [--match TEXT] [--seconds N]    the guest's unified log
+  guest-agent.py [--run RUN_DIR] log [--match TEXT] [--seconds N] [--debug]
   guest-agent.py ls PATH | get PATH [FILE] | put FILE PATH [MODE] | push DIRECTORY PATH | remove PATH
+  guest-agent.py extensions POINT | signal PID [NUMBER]             an extension point's extensions; kill(2) as mobile
+  guest-agent.py volume PATH                                         the volume of a path
+  guest-agent.py database                                            LaunchServices' database as text
   guest-agent.py crashes [PROCESS]                                   crash reports, the crashed thread's frames
-  guest-agent.py apps | open BUNDLE_ID | register PATH               LaunchServices"""
+  guest-agent.py apps | open BUNDLE_ID | record BUNDLE_ID            LaunchServices"""
 import argparse
 import base64
 import json
@@ -19,7 +22,8 @@ parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.R
 parser.add_argument('--run', type=Path)
 parser.add_argument('--match', default='')
 parser.add_argument('--seconds', type=float, default=20)
-parser.add_argument('op', choices=('log', 'ls', 'get', 'put', 'push', 'remove', 'crashes', 'apps', 'open', 'register'))
+parser.add_argument('--debug', action='store_true', help='log: the messages of level Info and Debug too (the first log of a boot decides)')
+parser.add_argument('op', choices=('log', 'ls', 'get', 'put', 'push', 'remove', 'volume', 'database', 'extensions', 'signal', 'crashes', 'apps', 'open', 'record'))
 parser.add_argument('arguments', nargs='*')
 args = parser.parse_args()
 run = args.run or max((ROOT.parent / 'run').iterdir())
@@ -61,7 +65,7 @@ def ask(op, **fields):
 given = args.arguments
 try:
     if args.op == 'log':
-        ask('log', match=args.match)
+        ask('log', match=args.match, debug=args.debug)
         end = time.time() + args.seconds
         while reply := line(end):
             if 'log' in reply:
@@ -101,6 +105,18 @@ try:
         print('\n'.join(sorted(ask('apps')['apps'])))
     elif args.op == 'open':
         ask('open', bundle=given[0])
+    elif args.op == 'volume':
+        print(ask('volume', path=given[0])['volume'])
+    elif args.op == 'extensions':
+        print('\n'.join(sorted(ask('extensions', point=given[0])['extensions'])))
+    elif args.op == 'signal':
+        ask('signal', pid=int(given[0]), signal=int(given[1]) if len(given) > 1 else 15)
+    elif args.op == 'database':
+        ask('database', path='/private/var/tmp/launchservices.txt')
+        sys.stdout.buffer.write(base64.b64decode(ask('get', path='/private/var/tmp/launchservices.txt')['data']))
+    elif args.op == 'record':
+        for name, text in sorted(ask('record', bundle=given[0])['record'].items()):
+            print(f'{name}: {text}')
     else:
         ask(args.op, path=given[0])
 except RuntimeError as error:

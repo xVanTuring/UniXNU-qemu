@@ -21,6 +21,7 @@ bool qemu_metal_answer(const char *selector, uint64_t *value);
 void qemu_metal_log(const char *format, ...) __attribute__((format(printf, 1, 2)));
 void qemu_metal_answer_gaps(Class cls);
 void qemu_metal_trace_base(Class device);
+void qemu_metal_give_limits(Class device);
 void qemu_metal_watch_crashes(void);
 }
 
@@ -99,6 +100,45 @@ void gapForward(id self, SEL, NSInvocation *invocation) {
 extern "C" void qemu_metal_answer_gaps(Class cls) {
     class_addMethod(cls, @selector(methodSignatureForSelector:), (IMP)gapSignature, "@24@0:8:16");
     class_addMethod(cls, @selector(forwardInvocation:), (IMP)gapForward, "v24@0:8@16");
+}
+
+// The table behind -[_MTLDevice limits], which the base class leaves empty for the frontend's device and frameworks read directly (Photos took
+// a largest texture of 0 x 0 from it). Every entry has a query of its own in Apple's SPI, in this order, one 32-bit word each; the Mac's
+// device answers them. -[_MTLDevice maxTextureWidth2D] and the like read the same table.
+namespace {
+const char *const kLimits[] = {
+    "maxFramebufferStorageBits", "linearTextureArrayAlignmentBytes", "linearTextureArrayAlignmentSlice", "maxTileBuffers", "maxTileTextures",
+    "maxTileSamplers", "maxTileInlineDataSize", "minTilePixels", "maxColorAttachments", "maxVertexAttributes", "maxVertexBuffers",
+    "maxVertexTextures", "maxVertexSamplers", "maxVertexInlineDataSize", "maxInterpolants", "maxFragmentBuffers", "maxFragmentTextures",
+    "maxFragmentSamplers", "maxFragmentInlineDataSize", "maxComputeBuffers", "maxComputeTextures", "maxComputeSamplers",
+    "maxComputeInlineDataSize", "maxComputeLocalMemorySizes", "maxTotalComputeThreadsPerThreadgroup", "maxComputeThreadgroupMemory",
+    nullptr /* maxLineWidth */, nullptr /* maxPointSize */, "maxVisibilityQueryOffset", nullptr, "minConstantBufferAlignmentBytes",
+    "minBufferNoCopyAlignmentBytes", "maxTextureWidth1D", "maxTextureWidth2D", "maxTextureHeight2D", "maxTextureWidth3D", "maxTextureHeight3D",
+    "maxTextureDepth3D", "maxTextureDimensionCube", "maxTextureLayers", "linearTextureAlignmentBytes", "iosurfaceTextureAlignmentBytes",
+    "iosurfaceReadOnlyTextureAlignmentBytes", "deviceLinearTextureAlignmentBytes", "deviceLinearReadOnlyTextureAlignmentBytes",
+    "maxFunctionConstantIndices", "maxComputeThreadgroupMemoryAlignmentBytes", "maxInterpolatedComponents", "maxTessellationFactor",
+    "maxIndirectBuffers", "maxIndirectTextures", "maxIndirectSamplers", "maxIndirectSamplersPerDevice", "maxFenceInstances", "maxViewportCount",
+    "maxCustomSamplePositions", "maxVertexAmplificationFactor", "maxVertexAmplificationCount", "maxTextureBufferWidth", "maxComputeAttributes",
+    "maxIOCommandsInFlight", "maxPredicatedNestingDepth", "maxAccelerationStructureLevels", "maxConstantBufferArguments"};
+constexpr size_t kLimitCount = sizeof kLimits / sizeof *kLimits;
+const uint32_t *deviceLimits(id, SEL) {
+    static uint32_t table[kLimitCount + 16]; // the entries after these are newer than the target
+    static std::once_flag once;
+    std::call_once(once, [] {
+        for (size_t i = 0; i < kLimitCount; i++) {
+            uint64_t value = 0;
+            if (kLimits[i] && !qemu_metal_answer(kLimits[i], &value)) qemu_metal_log("limits: the Mac has no %s", kLimits[i]);
+            table[i] = (uint32_t)value;
+        }
+        const float line = 16, point = 511;
+        memcpy(&table[0x68 / 4], &line, 4);
+        memcpy(&table[0x6c / 4], &point, 4);
+    });
+    return table;
+}
+}
+extern "C" void qemu_metal_give_limits(Class device) {
+    class_replaceMethod(device, sel_registerName("limits"), (IMP)deviceLimits, "^I16@0:8");
 }
 
 extern "C" void qemu_metal_trace_base(Class device) {

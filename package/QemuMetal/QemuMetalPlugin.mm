@@ -20,6 +20,7 @@ extern "C" void qemu_metal_add_libraries(Class device);
 extern "C" void qemu_metal_answer_gaps(Class cls);
 extern "C" bool qemu_metal_answer(const char *selector, uint64_t *value);
 extern "C" void qemu_metal_trace_base(Class device);
+extern "C" void qemu_metal_give_limits(Class device);
 extern "C" void qemu_metal_watch_crashes(void);
 extern "C" void qemu_metal_complete_frontend(void *device);
 extern "C" void qemu_metal_log(const char *format, ...) __attribute__((format(printf, 1, 2)));
@@ -108,6 +109,7 @@ id open(unsigned port) {
     qemu_metal_complete_frontend((__bridge void *)device);
     qemu_metal_add_libraries(object_getClass(device));
     qemu_metal_answer_gaps(object_getClass(device));
+    qemu_metal_give_limits(object_getClass(device));
     // The frontend withholds the extended-range ten-bit formats, so that the render server keeps an eight-bit framebuffer. Everyone else gets
     // the Mac's answer: a CAMetalLayer of PencilKit's raises without them.
     uint64_t extended = 0;

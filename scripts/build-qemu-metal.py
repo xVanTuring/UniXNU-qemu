@@ -307,6 +307,11 @@ def seed():
             logging = mount / 'preferences/Logging'
             logging.mkdir(parents=True, exist_ok=True)
             (logging / 'com.apple.system.logging.plist').write_bytes(plistlib.dumps({'Enable-Private-Data': True}))
+            # UNIXNU_QEMU_DEBUG_LOG: subsystems, separated by commas, whose debug messages guest-agent.py log --debug then shows.
+            for subsystem in filter(None, os.environ.get('UNIXNU_QEMU_DEBUG_LOG', '').split(',')):
+                (logging / 'Subsystems').mkdir(exist_ok=True)
+                (logging / f'Subsystems/{subsystem}.plist').write_bytes(
+                    plistlib.dumps({'DEFAULT-OPTIONS': {'Level': {'Enable': 'Debug', 'Persist': 'Debug'}}}))
             # FairPlay's daemon cannot run without its kernel extension, and launchd holds a request to it until it does: lockdownd waits,
             # accountsd waits on lockdownd, and Notes and the widgets on accountsd. Disabled, the service does not exist and they go on.
             jobs = mount / 'db/com.apple.xpc.launchd/disabled.plist'

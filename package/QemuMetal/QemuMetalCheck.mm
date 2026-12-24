@@ -126,6 +126,7 @@ extern "C" void qemu_metal_complete_frontend(void *device);
 extern "C" bool qemu_metal_answer(const char *selector, uint64_t *value);
 extern "C" void qemu_metal_add_libraries(Class device);
 extern "C" void qemu_metal_answer_gaps(Class cls);
+extern "C" void qemu_metal_give_limits(Class device);
 // Device queries this Mac's QuartzCore sends that the frontend's device (the guest's) does not answer: every argument-less count of this
 // Mac's own device class it lacks answers as this Mac's device does. Feature flags stay the device's own (QemuMetalRemote.cpp kFlags): a
 // flag answered YES here sends the renderer to objects the frontend does not make (tile pipelines). Instrument only.
@@ -144,6 +145,7 @@ static void answerMacQueries(id device) {
     // The selectors the frontend lacks are answered as on the guest (QemuMetalGaps.mm), named in the host's log.
     qemu_metal_answer_gaps(objc_getClass("NBObject"));
     qemu_metal_answer_gaps(object_getClass(device));
+    qemu_metal_give_limits(object_getClass(device));
     Method compute = class_getInstanceMethod(object_getClass(device), @selector(newComputePipelineStateWithDescriptor:options:reflection:error:));
     gComputeWithDescriptor = method_setImplementation(compute, (IMP)loggedCompute);
     for (Class cls = object_getClass(gMacDevice); cls && cls != [NSObject class]; cls = class_getSuperclass(cls)) {
@@ -208,6 +210,14 @@ int main(int argc, char **argv) {
         }
         // A query this Mac's device does not answer is refused as unknown, and the host keeps serving.
         uint64_t unknown = 0;
+        // The table of limits (QemuMetalGaps.mm) against the Mac device's own, up to the entries newer than the target.
+        {
+            const SEL limits = sel_registerName("limits");
+            const auto table = [&](id device) {return ((const uint32_t *(*)(id, SEL))objc_msgSend)(device, limits);};
+            const uint32_t *mac = [gMacDevice respondsToSelector:limits] ? table(gMacDevice) : nullptr, *ours = table(remote);
+            for (unsigned i = 0; mac && i < 64; i++)
+                if (i != 0x74 / 4 && mac[i] != ours[i]) {std::printf("FAIL limit %u: Mac %u, remote %u\n", i, mac[i], ours[i]); return 1;}
+        }
         if (qemu_metal_answer("noSuchDeviceQuery", &unknown)) {std::printf("FAIL an unknown query was answered\n"); return 1;}
         if (!qemu_metal_answer("maxThreadgroupMemoryLength", &unknown) || !unknown) {
             std::printf("FAIL the host stopped answering after an unknown query\n");

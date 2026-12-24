@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // A development helper inside the guest (run-qemu.py --agent): it connects to 10.0.2.101:7000, an address only QEMU's user network answers
 // and which ends in RUN_DIR/agent.sock on this Mac, and serves scripts/guest-agent.py. Requests and answers are JSON objects, one to a line:
-//   {"op":"log","match":"text"}        the unified log from now on, the lines whose process, subsystem or text contains it ("" = all)
+//   {"op":"log","match":"text","debug":false}   the unified log from now on, the lines whose process, subsystem or text contains it ("" = all)
 //   {"op":"ls","path":...} {"op":"get","path":...} {"op":"put","path":...,"data":base64,"mode":420} {"op":"remove","path":...}
-//   {"op":"apps"} {"op":"open","bundle":...} {"op":"register","path":...}      LaunchServices: list, launch, add an app bundle
+//   {"op":"database","path":...}                                                LaunchServices' database as text, into a file
+//   {"op":"extensions","point":...} {"op":"signal","pid":...,"signal":...}      an extension point's extensions; kill(2) as mobile
+//   {"op":"volume","path":...}                                                  the volume of a path
+//   {"op":"apps"} {"op":"open","bundle":...} {"op":"record","bundle":...}      LaunchServices: list, launch, look up
 // launchd starts only the jobs of its signed cache, so the helper starts in the place of one of them, a daemon of the application cryptex
 // (which is on the Data volume here): it leaves a copy of itself running and becomes that daemon, webbookmarksd.original next to it. The
 // copy runs as mobile, trusted by its CDHash (scripts/build-qemu-metal.py), and does nothing without that connection.
@@ -11,6 +14,8 @@
 #import <objc/message.h>
 #include <arpa/inet.h>
 #include <dlfcn.h>
+#include <sys/mount.h>
+#include <sys/param.h>
 #include <fcntl.h>
 #include <mach-o/dyld.h>
 #include <netinet/tcp.h>
@@ -58,7 +63,7 @@ static void deliver(id event) {
              @"pid": @(((int (*)(id, SEL))objc_msgSend)(event, sel_registerName("processIdentifier"))),
              @"type": @(((unsigned long long (*)(id, SEL))objc_msgSend)(event, sel_registerName("logType")))});
 }
-static void startLog(NSString *match) {
+static void startLog(NSString *match, BOOL debug) {
     gMatch = match;
     if (gStream) {answer(@{@"ok": @YES}); return;}
     dlopen("/System/Library/PrivateFrameworks/LoggingSupport.framework/LoggingSupport", RTLD_NOW);
@@ -72,12 +77,19 @@ static void startLog(NSString *match) {
             answer(@{@"error": [NSString stringWithFormat:@"the log stream ended (%llu)", why]});
             gStream = nil;
         });
+        // OSActivityStreamFlags: 0x100 the messages of level Info, 0x20 those of level Debug, which the processes otherwise never send.
+        if (debug) ((void (*)(id, SEL, unsigned long long))objc_msgSend)(stream, sel_registerName("setFlags:"), 0x120);
         gStream = stream;
         ((void (*)(id, SEL))objc_msgSend)(stream, sel_registerName("activate"));
         answer(@{@"ok": @YES});
     });
 }
 
+// Declared, not sent by hand: a failed init releases its object, which ARC has to know.
+@interface NSObject (LaunchServicesRecords)
+- (instancetype)initWithBundleIdentifier:(NSString *)identifier allowPlaceholder:(BOOL)allow error:(NSError **)error;
+- (instancetype)initWithBundleIdentifier:(NSString *)identifier requireValid:(BOOL)valid error:(NSError **)error;
+@end
 static id workspace(void) {
     dlopen("/System/Library/Frameworks/CoreServices.framework/CoreServices", RTLD_NOW);
     return call(NSClassFromString(@"LSApplicationWorkspace"), "defaultWorkspace");
@@ -121,19 +133,84 @@ static NSDictionary *serve(NSDictionary *request) {
         const BOOL opened = ((BOOL (*)(id, SEL, id))objc_msgSend)(workspace(), sel_registerName("openApplicationWithBundleID:"), request[@"bundle"]);
         return opened ? @{@"ok": @YES} : @{@"error": @"not opened"};
     }
-    if ([op isEqual:@"register"]) {
-        // An app bundle that is in place already, as LaunchServices keeps a system app.
-        NSDictionary *info = [NSDictionary dictionaryWithContentsOfFile:[path stringByAppendingPathComponent:@"Info.plist"]];
-        if (!info) return @{@"error": @"no Info.plist"};
-        NSMutableDictionary *entry = [info mutableCopy];
-        entry[@"ApplicationType"] = @"System";
-        entry[@"Path"] = path;
-        entry[@"IsDeletable"] = @NO;
-        entry[@"CodeInfoIdentifier"] = entry[@"SignerIdentity"] = info[@"CFBundleIdentifier"];
-        entry[@"IsAdHocSigned"] = @YES;
-        entry[@"SignatureVersion"] = @132352;
-        const BOOL done = ((BOOL (*)(id, SEL, id))objc_msgSend)(workspace(), sel_registerName("registerApplicationDictionary:"), entry);
-        return done ? @{@"ok": @YES} : @{@"error": @"LaunchServices refused the bundle"};
+    if ([op isEqual:@"volume"]) {
+        // The volume a path is on, as statfs and Foundation have it, and whether a bookmark of that volume leads back to it: LaunchServices
+        // finds an application's extensions only on a volume that passes this.
+        struct statfs volume = {};
+        if (statfs(path.fileSystemRepresentation, &volume)) return @{@"error": @(strerror(errno))};
+        NSURL *root = nil, *resolved = nil;
+        id identifier = nil, resolvedIdentifier = nil;
+        [[NSURL fileURLWithPath:path] getResourceValue:&root forKey:NSURLVolumeURLKey error:nil];
+        [root getResourceValue:&identifier forKey:NSURLVolumeIdentifierKey error:nil];
+        NSError *problem = nil;
+        NSData *bookmark = [root bookmarkDataWithOptions:0 includingResourceValuesForKeys:nil relativeToURL:nil error:&problem];
+        if (bookmark) resolved = [NSURL URLByResolvingBookmarkData:bookmark options:0 relativeToURL:nil bookmarkDataIsStale:nil error:&problem];
+        [resolved getResourceValue:&resolvedIdentifier forKey:NSURLVolumeIdentifierKey error:nil];
+        NSMutableString *values = [NSMutableString string];
+        for (NSURLResourceKey key in @[NSURLIsRegularFileKey, NSURLIsDirectoryKey, NSURLIsPackageKey, NSURLIsExecutableKey, NSURLIsReadableKey, NSURLIsSymbolicLinkKey,
+                                       NSURLIsVolumeKey, NSURLFileResourceIdentifierKey, NSURLVolumeIdentifierKey, NSURLFileIdentifierKey, NSURLCanonicalPathKey,
+                                       NSURLParentDirectoryURLKey, NSURLFileSizeKey, NSURLContentModificationDateKey, NSURLFileSecurityKey, NSURLIsHiddenKey,
+                                       @"_NSURLFileIDKey", @"_NSURLVolumeIDKey", @"_NSURLIsApplicationKey", @"_NSURLIsTrashFolderKey", @"_NSURLPathKey"]) {
+            id value = nil;
+            NSError *failure = nil;
+            [[NSURL fileURLWithPath:path] getResourceValue:&value forKey:key error:&failure];
+            [values appendFormat:@"\n  %@ = %@%@", key, value, failure ? [@" " stringByAppendingString:failure.description] : @""];
+        }
+        return @{@"volume": [NSString stringWithFormat:@"%s from %s (%s) fsid %x:%x flags %x\nroot %@ identifier %@\nbookmark %lu bytes -> %@ identifier %@ %@%@",
+            volume.f_mntonname, volume.f_mntfromname, volume.f_fstypename, volume.f_fsid.val[0], volume.f_fsid.val[1], volume.f_flags,
+            root, identifier, (unsigned long)bookmark.length, resolved, resolvedIdentifier, problem ?: @"", values]};
+    }
+    if ([op isEqual:@"database"]) {
+        // LaunchServices' own text of its database, into a file.
+        workspace();
+        bool (*display)(FILE *, const char *, const uid_t *, NSArray *, NSArray *, NSDictionary *, unsigned long long, NSError **) = dlsym(RTLD_DEFAULT, "_LSDisplayData");
+        FILE *file = display ? fopen(path.fileSystemRepresentation, "w") : NULL;
+        if (!file) return @{@"error": @"no database text"};
+        const bool shown = display(file, NULL, NULL, nil, nil, nil, 0, NULL);
+        fclose(file);
+        return @{@"ok": @(shown)};
+    }
+    if ([op isEqual:@"extensions"]) {
+        // The extensions of an extension point, as the plug-in service finds them for its clients.
+        NSError *problem = nil;
+        NSArray *found = ((NSArray *(*)(id, SEL, id, NSError **))objc_msgSend)(NSClassFromString(@"NSExtension"),
+            sel_registerName("extensionsWithMatchingAttributes:error:"), @{@"NSExtensionPointName": request[@"point"]}, &problem);
+        NSMutableArray *names = [NSMutableArray array];
+        for (id extension in found) [names addObject:call(extension, "identifier") ?: @"?"];
+        return problem ? @{@"error": problem.description} : @{@"extensions": names};
+    }
+    if ([op isEqual:@"signal"])
+        return kill([request[@"pid"] intValue], [request[@"signal"] intValue]) ? @{@"error": @(strerror(errno))} : @{@"ok": @YES};
+    if ([op isEqual:@"record"]) {
+        // What LaunchServices says of an application or an extension: its record, or the error of the lookup, with and without its validation.
+        workspace();   // loads the classes
+        NSMutableDictionary *answers = [NSMutableDictionary dictionary];
+        for (NSString *name in @[@"LSApplicationRecord", @"LSApplicationExtensionRecord"])
+            for (NSNumber *valid in @[@NO, @YES]) {
+                NSError *problem = nil;
+                const BOOL application = [name isEqual:@"LSApplicationRecord"];
+                id record = [NSClassFromString(name) alloc];
+                record = application ? [record initWithBundleIdentifier:request[@"bundle"] allowPlaceholder:!valid.boolValue error:&problem]
+                                     : [record initWithBundleIdentifier:request[@"bundle"] requireValid:valid.boolValue error:&problem];
+                NSString *text = record ? [NSString stringWithFormat:@"%@ %@", record, application ? call(record, "applicationState") : @""]
+                                        : [NSString stringWithFormat:@"%@ %@", problem, problem.userInfo];
+                answers[[NSString stringWithFormat:@"%@ valid=%@", name, valid]] = text;
+            }
+        // The same extension as the plug-in service sees it.
+        id proxy = ((id (*)(id, SEL, id))objc_msgSend)(NSClassFromString(@"LSPlugInKitProxy"), sel_registerName("pluginKitProxyForIdentifier:"), request[@"bundle"]);
+        id owner = proxy ? call(proxy, "containingBundle") : nil;
+        NSMutableString *facts = [NSMutableString stringWithFormat:@"%@ url %@ owner %@ (%@)", proxy, proxy ? call(proxy, "bundleURL") : nil, owner, [owner class]];
+        for (NSString *name in @[@"isPlaceholder", @"isInstalled", @"isRestricted", @"isLaunchProhibited", @"isDeletable", @"isRemovedSystemApp", @"isOnSystemVolume"]) {
+            const SEL selector = NSSelectorFromString(name);
+            for (id object in owner ? @[proxy, owner] : @[])
+                if ([object respondsToSelector:selector])
+                    [facts appendFormat:@" %@.%@=%d", object == proxy ? @"plugin" : @"owner", name, ((BOOL (*)(id, SEL))objc_msgSend)(object, selector)];
+        }
+        if (owner) [facts appendFormat:@" owner url %@", call(owner, "bundleURL")];
+        answers[@"plugin"] = facts;
+        id record = [[NSClassFromString(@"LSApplicationExtensionRecord") alloc] initWithBundleIdentifier:request[@"bundle"] requireValid:NO error:NULL];
+        if (record) answers[@"owner record"] = [NSString stringWithFormat:@"%@", call(record, "containingBundleRecord")];
+        return @{@"record": answers};
     }
     return @{@"error": @"unknown op"};
 }
@@ -179,7 +256,7 @@ int main(int argc, char **argv) {
                                                                         options:0 error:nil];
                 [held replaceBytesInRange:NSMakeRange(0, (NSUInteger)(end - start) + 1) withBytes:NULL length:0];
                 if (![request isKindOfClass:[NSDictionary class]]) {answer(@{@"error": @"not a request"}); continue;}
-                if ([request[@"op"] isEqual:@"log"]) startLog(request[@"match"] ?: @"");
+                if ([request[@"op"] isEqual:@"log"]) startLog(request[@"match"] ?: @"", [request[@"debug"] boolValue]);
                 else @try {
                     answer(serve(request));
                 } @catch (NSException *exception) {
