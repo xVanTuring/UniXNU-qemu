@@ -3,14 +3,14 @@
 
   qemu-input.py [--run RUN_DIR] STEP...
 
-  tap X Y              touch at screen pixel X Y and lift
+  tap X Y              touch at X Y and lift, in points (pixels of the screen divided by run-qemu.py --scale)
   swipe X1 Y1 X2 Y2    touch at X1 Y1, move to X2 Y2 in eight steps, lift
   home                 press the Home key (VirtioInput.cpp: Home presses the Home button)
   shot NAME            screenshot to RUN_DIR/NAME.png
   sleep N              wait N seconds
 
 The events go to QEMU's VirtIO tablet and keyboard as the cocoa window's would (input-send-event, send-key), so the guest's
-VirtioInput.cpp makes them touches of NativeHidInput. Pixels are those of the guest's screen (run-qemu.py --screen).
+VirtioInput.cpp makes them touches of NativeHidInput.
 """
 import argparse
 import json
@@ -33,6 +33,8 @@ command = (run / 'command.txt').read_text()
 path = re.search(r'-qmp unix:([^,\s]+)', command)[1]
 size = re.search(r'ramfb-size,string=(\d+)x(\d+)', command)
 width, height = (int(size[1]), int(size[2])) if size else (800, 600)
+scale = int((re.search(r'unit-scale=(\d)', (run / 'esp/EFI/UniXNU/unixnu.toml').read_text()) or [0, 1])[1])
+width, height = width // scale, height // scale
 
 connection = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
 connection.settimeout(30)

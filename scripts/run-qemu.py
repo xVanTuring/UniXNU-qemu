@@ -38,11 +38,13 @@ parser.add_argument('--native-user', action='store_true',
 parser.add_argument('--os-root', action='store_true',
                     help='attach the OS disk image of the IPSW read-only as a VirtIO block device, the root of a kernel '
                          'built with qemu_root_defconfig (scripts/build-os-root.py)')
-parser.add_argument('--screen', default='1376x1024',
-                    help='WIDTHxHEIGHT of the screen (package/QemuRamfbPkg switches ramfb before DarwinBoot), or '
-                         '"firmware" for the firmware\'s 800x600. Keep WIDTH a multiple of 16 (rows of a multiple of '
-                         '64 bytes): at 1366, the 12.9-inch iPad Pro\'s 1366x1024 points, every row of the picture '
-                         'lands 2-3 bytes off. 1376x1024 is the nearest such size')
+parser.add_argument('--screen', default='2736x2048',
+                    help='the size of QEMU\'s frame buffer (package/QemuRamfbPkg sets it before the menu), or "firmware" for '
+                         'the 800x600 of QEMU\'s firmware. The width must be a multiple of 16 (rows of a multiple of 64 bytes): '
+                         '2736x2048 is the nearest such size to the 2732x2048 of the 12.9-inch iPad Pro this guest is')
+parser.add_argument('--scale', type=int, choices=(1, 2), default=None,
+                    help='pixels to a point. Default: 2 for a screen 2000 pixels wide or more, as that iPad has (its wallpapers exist '
+                         'for 2 only), else 1')
 parser.add_argument('--shared-window', type=int, default=0, metavar='MIB',
                     help='add MIB of guest memory, shared with this Mac through RUN_DIR/shared.bin, as a second memory '
                          'node after the 6 GiB (guest physical 0x1c0000000); scripts/guest-ram.py maps it. The file '
@@ -65,6 +67,9 @@ parser.add_argument('--net', choices=('none', 'local', 'user'), default='none',
                     help='a VirtIO network card (package/VirtioNet.cpp, en0) on QEMU\'s user network. local: closed, only the test '
                          'page of scripts/guest-page.py answers, at http://10.0.2.100/, and its requests go to RUN_DIR/page.log. '
                          'user: the guest reaches the internet through this Mac and its address')
+parser.add_argument('--agent', action='store_true',
+                    help='with --net, let the guest\'s development helper (package/GuestAgent) reach scripts/guest-agent.py through '
+                         'RUN_DIR/agent.sock: its log, files and applications')
 parser.add_argument('--accel', choices=('tcg', 'hvf'), default='tcg',
                     help='tcg emulates a Cortex-A710; hvf runs the guest on this Mac\'s CPU (Hypervisor.framework). The '
                          'payload must be built for the same accelerator: UNIXNU_QEMU_ACCEL=hvf for hvf')
@@ -74,6 +79,8 @@ parser.add_argument('--smp', type=int, default=None, metavar='N',
 args = parser.parse_args()
 if args.smp is None:
     args.smp = 4 if args.os_root and args.accel == 'hvf' else 1
+if args.scale is None:
+    args.scale = 2 if args.screen != 'firmware' and int(args.screen.split('x')[0]) >= 2000 else 1
 if args.native_user and args.os_root:
     parser.error('--native-user boots from md0; leave out --os-root')
 if args.metal and not args.shared_window:
@@ -115,6 +122,7 @@ if args.screen != 'firmware':
     shutil.copyfile(ramfb, esp / 'EFI/UniXNU/Payloads/QemuRamfb.efi')
     config = config.replace('[[driver]]\npath = "Payloads/DarwinBoot.efi"',
                             '[[driver]]\npath = "Payloads/QemuRamfb.efi"\n\n[[driver]]\npath = "Payloads/DarwinBoot.efi"', 1)
+    config = config.replace('offline-legacy-unit-scale=1', f'offline-legacy-unit-scale={args.scale}', 1)
     (esp / 'EFI/UniXNU/unixnu.toml').write_text(config)
 
 spec = importlib.util.spec_from_file_location('make_qemu_adt', ROOT / 'scripts/make-qemu-adt.py')
@@ -238,6 +246,9 @@ if args.net != 'none':
         # restrict=on: nothing leaves QEMU but the forward below, which runs the page's script once per connection.
         page = shlex.join([sys.executable, str(ROOT / 'scripts/guest-page.py'), str(out / 'page.log')])
         network += ',restrict=on,guestfwd=tcp:10.0.2.100:80-cmd:' + page.replace(',', ',,')
+    if args.agent:
+        command += ['-chardev', f'socket,id=agent,path={out / "agent.sock"},server=on,wait=off']
+        network += ',guestfwd=tcp:10.0.2.101:7000-chardev:agent'
     command += ['-netdev', network, '-device', 'virtio-net-device,netdev=net0']
 (out / 'command.txt').write_text(' '.join(str(part) for part in command) + '\n')
 hosts = []

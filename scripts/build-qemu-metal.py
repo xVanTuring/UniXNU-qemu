@@ -180,16 +180,42 @@ def app_trust_module():
     sys.exit('No version-2 module in the application trust cache')
 
 
-def trust(cdhash):
-    # The owner module of make-owner-trust-bundle.py with this bundle's CDHash, then the original modules byte for byte: the OS volume's,
+AGENT = OUT / 'guest-agent'
+AGENT_PLACE = 'preboot/Cryptexes/App/usr/libexec/webbookmarksd'
+
+
+def agent():
+    # The development helper (package/GuestAgent), idle unless run-qemu.py --agent answers it. It starts in the place of a daemon of the
+    # application cryptex and hands over to it (GuestAgent.m).
+    shutil.rmtree(AGENT, ignore_errors=True)
+    AGENT.mkdir(parents=True)
+    sdk = subprocess.check_output(['xcrun', '--sdk', 'iphoneos', '--show-sdk-path'], text=True).strip()
+    executable = AGENT / 'guestagent'
+    run(['xcrun', 'clang', '-target', 'arm64-apple-ios17.0', '-isysroot', sdk, '-fobjc-arc', '-O1', '-Wall', '-Wextra', '-Werror',
+         '-Wno-unused-parameter', ROOT / 'kits/qemu/GuestAgent/GuestAgent.m', '-framework', 'Foundation', '-o', executable])
+    entitlements = AGENT / 'entitlements.plist'
+    entitlements.write_bytes(plistlib.dumps({
+        'platform-application': True, 'com.apple.private.security.storage.AppDataContainers': True,
+        'com.apple.private.security.storage.AppBundles': True, 'com.apple.private.security.no-container': True, 'com.apple.private.security.no-sandbox': True,
+        'com.apple.private.logging.admin': True, 'com.apple.private.logging.diagnostic': True, 'com.apple.private.logging.stream': True,
+        'com.apple.private.coreservices.canmaplsdatabase': True, 'com.apple.lsapplicationworkspace.rebuildappdatabases': True,
+        'com.apple.private.mobileinstall.allowedSPI': ['InstallForLaunchServices', 'Install', 'UninstallForLaunchServices', 'Uninstall'],
+        'com.apple.springboard.launchapplications': True, 'com.apple.frontboard.launchapplications': True}))
+    run(['codesign', '--force', '--sign', '-', '--pagesize', '4096', '--identifier', 'org.unixnu.guestagent', '--entitlements', entitlements, executable])
+    detail = subprocess.run(['codesign', '--display', '--verbose=4', executable], capture_output=True, text=True, check=True).stderr
+    return re.search(r'^CDHash=([a-f0-9]{40})$', detail, re.M)[1]
+
+
+def trust(*cdhashes):
+    # The owner module of make-owner-trust-bundle.py with the CDHashes of this board's binaries, then the original modules byte for byte: the OS volume's,
     # SystemOS's and the application cryptex's.
     original = ORIGINAL_TRUST.read_bytes()
     if hashlib.sha256(original).hexdigest() != '7416ca4f8377146626bb284e2133c76bee6cb4e3ee0af5d648b186235a7323a7':
         sys.exit(f'{ORIGINAL_TRUST} is not the original static/System trust bundle')
     offsets = struct.unpack_from('<2I', original, 4)
     originals = [original[offsets[0]:offsets[1]], original[offsets[1]:]]
-    hashes = [bytes.fromhex(cdhash)]
-    identifier = uuid.uuid5(uuid.NAMESPACE_URL, IDENTIFIER + ':' + cdhash)
+    hashes = sorted(bytes.fromhex(h) for h in cdhashes)
+    identifier = uuid.uuid5(uuid.NAMESPACE_URL, IDENTIFIER + ':' + ''.join(h.hex() for h in hashes))
     own = struct.pack('<I16sI', 2, identifier.bytes, len(hashes)) + b''.join(h + bytes([2, 0, 0, 0]) for h in hashes)
     modules = [own, *originals, app_trust_module()]
     starts, cursor = [], 4 + 4 * len(modules)
@@ -239,6 +265,14 @@ def seed():
                 for path in [target, *target.rglob('*')]:
                     if not path.is_symlink():
                         os.chmod(path, 0o755 if path.is_dir() or os.access(path, os.X_OK) else 0o644)
+            place = mount / 'ngpu' / AGENT_PLACE
+            place.rename(place.with_name(place.name + '.original'))
+            shutil.copyfile(AGENT / 'guestagent', place)
+            os.chmod(place, 0o755)
+            # The log's <private> fields in full, for the helper.
+            logging = mount / 'preferences/Logging'
+            logging.mkdir(parents=True, exist_ok=True)
+            (logging / 'com.apple.system.logging.plist').write_bytes(plistlib.dumps({'Enable-Private-Data': True}))
             for directory in (mount / 'ngpu/preboot', mount / 'ngpu/preboot/Cryptexes'):
                 os.chmod(directory, 0o755)
             # The render server picks a 10-bit "deep" and a compressed framebuffer unless told not to, and reads that when it starts,
@@ -260,7 +294,7 @@ def seed():
 
 def guest():
     OUT.mkdir(parents=True, exist_ok=True)
-    trust(bundle())
+    trust(bundle(), agent())
     seed()
 
 
