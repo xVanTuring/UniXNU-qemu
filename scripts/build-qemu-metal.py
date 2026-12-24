@@ -8,12 +8,15 @@
                                    renders a layer tree through the frontend, the window and the host, and the pixels are checked
   build-qemu-metal.py guest        the plugin bundle for iPadOS (QemuMetal.bundle, 4 KiB-signed), the owner trust cache that adds its
                                    CDHash to the two original modules, and a copy of the 1 GiB Data seed that carries the bundle in
-                                   /private/var/ngpu/addons (the kernel's addon mount, sheng-gpu-addon=1) and the render server's
-                                   framebuffer preferences
+                                   /private/var/ngpu/addons (the kernel's addon mount, gpu-addon=1) and the render server's
+                                   framebuffer preferences, the default wallpaper with PNG images (/private/var/ngpu/wallpaper: ImageIO
+                                   has no HEIC decoder here) and the application cryptex (/private/var/ngpu/preboot/Cryptexes/App, which
+                                   the kernel shows at /System/Cryptexes/App; Safari's lists and daemons are in it)
 
 Output stays under build/qemu-metal. The frontend is UniXNU's (drivers/QemuMetalFrontend/NativeBridgeMetalFrontend.mm), unchanged; only
 the bridge under it (bridge/NativeMetalObjects.h) is this board's.
 """
+import contextlib
 import hashlib
 import json
 import os
@@ -26,6 +29,7 @@ import sys
 import tempfile
 import time
 import uuid
+import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -85,6 +89,7 @@ def check():
 
 IDENTIFIER = 'tech.xvanturing.QemuMetal'
 BUNDLE = OUT / 'QemuMetal.bundle'
+OS_IMAGE, APP_IMAGE = '044-76040-038.dmg', '044-75188-038.dmg'
 SEED = ROOT / '.cache/firmware/owner-data/owner-data-1g.dbr'
 ORIGINAL_TRUST = ROOT / 'build/original-static-system-trust/original-static-system.bundle'
 
@@ -116,8 +121,68 @@ def bundle():
     return cdhash
 
 
+@contextlib.contextmanager
+def volume(name):
+    # The APFS volume of a disk image of the IPSW (scripts/build-os-root.py extracts them), read-only. An image a guest is running from
+    # is attached already and cannot be attached again: its volume is mounted from the device it has.
+    image = ROOT / '.cache/firmware/target-volumes' / name
+    images = plistlib.loads(subprocess.check_output(['hdiutil', 'info', '-plist']))['images']
+    entities = next((i['system-entities'] for i in images if Path(i['image-path']).resolve() == image.resolve()), None)
+    owned = entities is None
+    if owned:
+        entities = plistlib.loads(subprocess.check_output(['hdiutil', 'attach', '-readonly', '-nomount', '-noverify', '-noautofsck',
+                                                           '-plist', str(image)]))['system-entities']
+    slices = [e['dev-entry'] for e in entities if re.fullmatch(r'/dev/disk\d+s\d+', e['dev-entry']) and
+              e.get('content-hint', '').startswith('41504653')]
+    try:
+        mounted = re.search(rf'^{re.escape(slices[-1])} on (.+) \(', subprocess.check_output(['mount'], text=True), re.M)
+        if mounted:
+            yield Path(mounted[1])
+            return
+        with tempfile.TemporaryDirectory(prefix='volume-') as mount:
+            run(['mount_apfs', '-o', 'rdonly,nobrowse', slices[-1], mount])
+            try:
+                yield Path(mount)
+            finally:
+                run(['umount', mount])
+    finally:
+        if owned:
+            subprocess.run(['hdiutil', 'detach', entities[0]['dev-entry']], check=True, stdout=subprocess.DEVNULL)
+
+
+def overlays():
+    # Copies made once from the unchanged images: (directory, its place below the Data volume's ngpu).
+    wallpaper, app = OUT / 'wallpaper', OUT / 'app-cryptex'
+    if not wallpaper.is_dir():
+        with volume(OS_IMAGE) as mount:
+            run([sys.executable, ROOT / 'scripts/make-wallpaper-overlay.py', mount, wallpaper])
+    if not app.is_dir():
+        if not (ROOT / '.cache/firmware/target-volumes' / APP_IMAGE).is_file():
+            run([sys.executable, ROOT / 'scripts/extract-target-volume.py', 'Cryptex1,AppOS', '--ipsw', os.environ['UNIXNU_IPSW']])
+        with volume(APP_IMAGE) as mount:
+            work = OUT / 'app-cryptex.partial'
+            shutil.rmtree(work, ignore_errors=True)
+            work.mkdir()
+            for top in ('System', 'usr'):
+                shutil.copytree(mount / top, work / top, symlinks=True)
+            work.rename(app)
+    return [(wallpaper, 'wallpaper'), (app, 'preboot/Cryptexes/App')]
+
+
+def app_trust_module():
+    # The application cryptex's own trust cache: the version-2 module in its IM4P, byte for byte.
+    with zipfile.ZipFile(os.environ['UNIXNU_IPSW']) as archive:
+        data = archive.read(f'Firmware/{APP_IMAGE}.trustcache')
+    for at in range(len(data) - 24):
+        version, count = struct.unpack_from('<I', data, at)[0], struct.unpack_from('<I', data, at + 20)[0]
+        if version == 2 and 0 < count < 4096 and at + 24 + 24 * count == len(data):
+            return data[at:]
+    sys.exit('No version-2 module in the application trust cache')
+
+
 def trust(cdhash):
-    # The owner module of make-owner-trust-bundle.py with this bundle's CDHash, then the two original modules byte for byte.
+    # The owner module of make-owner-trust-bundle.py with this bundle's CDHash, then the original modules byte for byte: the OS volume's,
+    # SystemOS's and the application cryptex's.
     original = ORIGINAL_TRUST.read_bytes()
     if hashlib.sha256(original).hexdigest() != '7416ca4f8377146626bb284e2133c76bee6cb4e3ee0af5d648b186235a7323a7':
         sys.exit(f'{ORIGINAL_TRUST} is not the original static/System trust bundle')
@@ -126,13 +191,13 @@ def trust(cdhash):
     hashes = [bytes.fromhex(cdhash)]
     identifier = uuid.uuid5(uuid.NAMESPACE_URL, IDENTIFIER + ':' + cdhash)
     own = struct.pack('<I16sI', 2, identifier.bytes, len(hashes)) + b''.join(h + bytes([2, 0, 0, 0]) for h in hashes)
-    modules = [own, *originals]
-    starts, cursor = [], 16
+    modules = [own, *originals, app_trust_module()]
+    starts, cursor = [], 4 + 4 * len(modules)
     for module in modules:
         starts.append(cursor)
         cursor += len(module)
     out = OUT / 'owner-trust.bundle'
-    out.write_bytes(struct.pack('<4I', 3, *starts) + b''.join(modules))
+    out.write_bytes(struct.pack(f'<{1 + len(modules)}I', len(modules), *starts) + b''.join(modules))
     print('owner trust cache', out, hashlib.sha256(out.read_bytes()).hexdigest())
     return out
 
@@ -142,6 +207,7 @@ def seed():
     import packed_ramdisk
     output = OUT / 'owner-data-1g-metal.dbr'
     output.unlink(missing_ok=True)
+    extra = overlays()
     logical, extents = packed_ramdisk.regions(SEED.read_bytes())
     with tempfile.TemporaryDirectory(prefix='metal-seed-', dir=OUT) as work:
         raw = Path(work) / 'seed.raw'
@@ -165,6 +231,16 @@ def seed():
             shutil.copytree(BUNDLE, target, symlinks=False)
             for path in [target, *target.rglob('*')]:
                 os.chmod(path, 0o755 if path.is_dir() or path.name == 'QemuMetal' else 0o644)
+            for source, place in extra:
+                target = mount / 'ngpu' / place
+                shutil.rmtree(target, ignore_errors=True)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copytree(source, target, symlinks=True)
+                for path in [target, *target.rglob('*')]:
+                    if not path.is_symlink():
+                        os.chmod(path, 0o755 if path.is_dir() or os.access(path, os.X_OK) else 0o644)
+            for directory in (mount / 'ngpu/preboot', mount / 'ngpu/preboot/Cryptexes'):
+                os.chmod(directory, 0o755)
             # The render server picks a 10-bit "deep" and a compressed framebuffer unless told not to, and reads that when it starts,
             # before the plugin runs: the preferences of its user (mobile) and root, its own domain and the global one, as on sheng.
             for home, name in [(h, n) for h in ('mobile', 'root') for n in ('backboardd.plist', '.GlobalPreferences.plist')]:

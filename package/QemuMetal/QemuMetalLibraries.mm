@@ -25,10 +25,12 @@ void *qemu_metal_source_library(const void *source, size_t length, const QMSourc
 long qemu_metal_extern_names(const void *library, char *out, size_t size);
 const char *nmb_last_error(void);
 void qemu_metal_add_libraries(Class device);
+void qemu_metal_log(const char *format, ...) __attribute__((format(printf, 1, 2)));
 }
 
 namespace {
 NSError *failure(NSString *why) {
+    qemu_metal_log("library refused: %s", why.UTF8String);
     return [NSError errorWithDomain:MTLLibraryErrorDomain code:MTLLibraryErrorCompileFailure userInfo:@{NSLocalizedDescriptionKey: why}];
 }
 void *handleOf(id object) {
@@ -47,9 +49,35 @@ struct Payload {
     }
 };
 
+// An attribute or an input node: its class and every integer property the class declares.
+void object(id value, bool attribute, Payload &out) {
+    std::vector<std::pair<std::string, uint64_t>> properties;
+    for (Class cls = object_getClass(value); cls && cls != [NSObject class]; cls = class_getSuperclass(cls)) {
+        unsigned count = 0;
+        objc_property_t *declared = class_copyPropertyList(cls, &count);
+        for (unsigned i = 0; i < count; i++) {
+            const char *attributes = property_getAttributes(declared[i]);
+            if (!strcmp(property_getName(declared[i]), "hash")) continue;
+            if (!attributes || attributes[0] != 'T' || !strchr("cCsSiIlLqQB", attributes[1])) continue;
+            NSNumber *number = [value valueForKey:@(property_getName(declared[i]))];
+            properties.push_back({property_getName(declared[i]), number.unsignedLongLongValue});
+        }
+        free(declared);
+    }
+    const char *name = object_getClassName(value);
+    const QMStitchObject header = {strlen(name) + 1, properties.size(), attribute};
+    out.append(&header, sizeof header);
+    out.append(name, header.classBytes);
+    for (const auto &property : properties) {
+        const QMStitchProperty fields = {property.first.size() + 1, property.second};
+        out.append(&fields, sizeof fields);
+        out.append(property.first.c_str(), fields.nameBytes);
+    }
+}
 // The request for a descriptor, or nil with the reason.
 NSString *request(MTLStitchedLibraryDescriptor *descriptor, Payload &out) {
     Class functionClass = objc_getClass("NBFunction");
+    const SEL earlyReturn = sel_registerName("isEarlyReturn");
     const QMStitched header = {descriptor.functions.count, descriptor.functionGraphs.count};
     out.append(&header, sizeof header);
     for (id function in descriptor.functions) {
@@ -71,20 +99,33 @@ NSString *request(MTLStitchedLibraryDescriptor *descriptor, Payload &out) {
                 if ([argument isKindOfClass:[MTLFunctionStitchingFunctionNode class]]) add(argument);
             for (MTLFunctionStitchingFunctionNode *dependency in nodes[i].controlDependencies) add(dependency);
         }
-        bool inlined = false;
-        for (id attribute in graph.attributes) inlined |= [attribute isKindOfClass:[MTLFunctionStitchingAttributeAlwaysInline class]];
-        if (!graph.outputNode) return @"a graph without an output node";
+        std::vector<id> objects;
+        for (id attribute in graph.attributes) objects.push_back(attribute);
+        const size_t attributes = objects.size();
+        std::unordered_map<void *, uint64_t> objectIndex;
+        for (MTLFunctionStitchingFunctionNode *node : nodes)
+            for (id argument in node.arguments) {
+                if ([argument isMemberOfClass:[MTLFunctionStitchingInputNode class]] || [argument isKindOfClass:[MTLFunctionStitchingFunctionNode class]] ||
+                    objectIndex.count((__bridge void *)argument)) continue;
+                objectIndex[(__bridge void *)argument] = objects.size();
+                objects.push_back(argument);
+            }
         const QMStitchGraph header = {strlen(graph.functionName.UTF8String ?: "") + 1, nodes.size(),
-                                      index[(__bridge void *)graph.outputNode], inlined};
+                                      graph.outputNode ? index[(__bridge void *)graph.outputNode] : QM_NONE, objects.size(),
+                                      [graph isKindOfClass:objc_getClass("MTLFunctionStitchingGraphSPI")]};
         out.append(&header, sizeof header);
         out.text(graph.functionName);
+        for (size_t i = 0; i < objects.size(); i++) object(objects[i], i < attributes, out);
         for (size_t i = 0; i < nodes.size(); i++) {
             MTLFunctionStitchingFunctionNode *node = nodes[i];
-            const QMStitchNode fields = {strlen(node.name.UTF8String ?: "") + 1, node.arguments.count, node.controlDependencies.count, i < listed};
+            const QMStitchNode fields = {strlen(node.name.UTF8String ?: "") + 1, node.arguments.count, node.controlDependencies.count, i < listed,
+                                         [node respondsToSelector:earlyReturn] && ((BOOL (*)(id, SEL))objc_msgSend)(node, earlyReturn)};
             out.append(&fields, sizeof fields);
             out.text(node.name);
             for (id argument in node.arguments) {
-                if ([argument isKindOfClass:[MTLFunctionStitchingInputNode class]])
+                if (objectIndex.count((__bridge void *)argument))
+                    out.word(QM_STITCH_OBJECT | objectIndex[(__bridge void *)argument]);
+                else if ([argument isKindOfClass:[MTLFunctionStitchingInputNode class]])
                     out.word(QM_STITCH_INPUT | [(MTLFunctionStitchingInputNode *)argument argumentIndex]);
                 else if ([argument isKindOfClass:[MTLFunctionStitchingFunctionNode class]])
                     out.word(index[(__bridge void *)argument]);
@@ -120,6 +161,10 @@ RETAINED id stitched(id self, SEL, MTLStitchedLibraryDescriptor *descriptor, NSE
     }
     if (error) *error = nil;
     return libraryOver(handle);
+}
+// Core Image's own entry (…SPI:), and the ones that also take an archive for the result: the same graphs.
+RETAINED id stitchedInto(id self, SEL selector, MTLStitchedLibraryDescriptor *descriptor, id, NSError **error) {
+    return stitched(self, selector, descriptor, error);
 }
 RETAINED id compiled(id self, SEL, NSString *source, MTLCompileOptions *options, NSError **error) {
     (void)self;
@@ -176,6 +221,44 @@ RETAINED id described(id self, SEL selector, id descriptor, NSError **error) {
     if (error) *error = function ? nil : notFound(local);
     return function;
 }
+// A pipeline the frontend refuses leaves only an error with its caller, which the OS drops: the log names it.
+using Pipeline = RETAINED id (*)(id, SEL, id, NSUInteger, void **, NSError **);
+Pipeline gPipeline[3];
+template <int N> RETAINED id pipeline(id self, SEL selector, id source, NSUInteger options, void **reflection, NSError **error) {
+    NSError *local = nil;
+    id state = gPipeline[N](self, selector, source, options, reflection, &local);
+    if (!state) qemu_metal_log("pipeline refused (%s): %s", [[source description] substringToIndex:MIN([source description].length, 400u)].UTF8String,
+                               local.localizedDescription.UTF8String ?: "no error");
+    if (error) *error = local;
+    return state;
+}
+// The asynchronous forms, which RenderBox (SwiftUI's renderer) uses: made at once, and handed over on a queue as Metal does.
+void deliver(dispatch_block_t block) {
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), block);
+}
+using Made = void (^)(id, NSError *);
+using MadeReflected = void (^)(id, id, NSError *);
+template <int N> void pipelineLater(id self, SEL selector, id source, Made handler) {
+    NSError *error = nil;
+    id state = pipeline<N>(self, selector, source, 0, nullptr, &error);
+    if (handler) deliver(^{handler(state, error);});
+}
+template <int N> void pipelineReflectedLater(id self, SEL selector, id source, NSUInteger options, MadeReflected handler) {
+    NSError *error = nil;
+    id state = pipeline<N>(self, selector, source, options, nullptr, &error);
+    if (handler) deliver(^{handler(state, nil, error);});
+}
+// A pipeline cache file of the process's own (RenderBox keeps one): none here, as on the first start of a device. The base class's own
+// implementation reads fields the frontend's device does not fill.
+RETAINED id noPipelineLibrary(id self, SEL, id, NSError **error) {
+    (void)self;
+    if (error) *error = [NSError errorWithDomain:MTLLibraryErrorDomain code:MTLLibraryErrorFileNotFound userInfo:@{NSLocalizedDescriptionKey: @"no pipeline library"}];
+    return nil;
+}
+template <int N> void watch(Class device, SEL selector) {
+    Method method = class_getInstanceMethod(device, selector);
+    if (method && !gPipeline[N]) gPipeline[N] = (Pipeline)method_setImplementation(method, (IMP)pipeline<N>);
+}
 NSArray<NSString *> *externNames(id self, SEL) {
     std::vector<char> text(1 << 16);
     const long count = qemu_metal_extern_names(handleOf(self), text.data(), text.size());
@@ -192,8 +275,20 @@ NSArray<NSString *> *externNames(id self, SEL) {
 extern "C" void qemu_metal_add_libraries(Class device) {
     class_addMethod(device, @selector(newLibraryWithStitchedDescriptor:error:), (IMP)stitched, "@32@0:8@16^@24");
     class_addMethod(device, @selector(newLibraryWithStitchedDescriptor:completionHandler:), (IMP)stitchedLater, "v32@0:8@16@?24");
+    class_addMethod(device, sel_registerName("newLibraryWithStitchedDescriptorSPI:error:"), (IMP)stitched, "@32@0:8@16^@24");
+    class_addMethod(device, sel_registerName("newLibraryWithStitchedDescriptor:destinationBinaryArchive:error:"), (IMP)stitchedInto, "@40@0:8@16@24^@32");
+    class_addMethod(device, sel_registerName("newLibraryWithStitchedDescriptorSPI:destinationBinaryArchive:error:"), (IMP)stitchedInto, "@40@0:8@16@24^@32");
     class_addMethod(device, @selector(newLibraryWithSource:options:error:), (IMP)compiled, "@40@0:8@16@24^@32");
     class_addMethod(device, @selector(newLibraryWithSource:options:completionHandler:), (IMP)compiledLater, "v40@0:8@16@24@?32");
+    watch<0>(device, @selector(newComputePipelineStateWithFunction:options:reflection:error:));
+    watch<1>(device, @selector(newComputePipelineStateWithDescriptor:options:reflection:error:));
+    watch<2>(device, @selector(newRenderPipelineStateWithDescriptor:options:reflection:error:));
+    class_addMethod(device, sel_registerName("newPipelineLibraryWithFilePath:error:"), (IMP)noPipelineLibrary, "@32@0:8@16^@24");
+    class_addMethod(device, @selector(newComputePipelineStateWithFunction:completionHandler:), (IMP)pipelineLater<0>, "v32@0:8@16@?24");
+    class_addMethod(device, @selector(newComputePipelineStateWithFunction:options:completionHandler:), (IMP)pipelineReflectedLater<0>, "v40@0:8@16Q24@?32");
+    class_addMethod(device, @selector(newComputePipelineStateWithDescriptor:options:completionHandler:), (IMP)pipelineReflectedLater<1>, "v40@0:8@16Q24@?32");
+    class_addMethod(device, @selector(newRenderPipelineStateWithDescriptor:completionHandler:), (IMP)pipelineLater<2>, "v32@0:8@16@?24");
+    class_addMethod(device, @selector(newRenderPipelineStateWithDescriptor:options:completionHandler:), (IMP)pipelineReflectedLater<2>, "v40@0:8@16Q24@?32");
     Class library = objc_getClass("NBLibrary");
     if (!library) return;
     class_addMethod(library, sel_registerName("externFunctionNames"), (IMP)externNames, "@16@0:8");

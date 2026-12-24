@@ -11,8 +11,8 @@
 // it under its own sandbox profile, which admits Metal's connection class: the connection is named AGXDeviceUserClient for that, as sheng's.
 //
 // Each connection owns one slot of the window (QemuMetalWire.h qm_slot), its own memory to the Mac: the render server slot 0, any other
-// process the first free one of the rest. Open type kOpenType; memory type 0 is the slot, which the plugin maps write-back cacheable, as
-// the kernel and the Mac do.
+// process the first free one of the rest. Open type kOpenType; method 0 maps the slot into the process write-back cacheable, as the kernel
+// and the Mac map it.
 #include "OriginalAcceleratorABI.h"
 #include "QemuMetalWire.h"
 #include <IOKit/IOMemoryDescriptor.h>
@@ -46,8 +46,14 @@ OSDefineMetaClassAndStructors(AGXAccelerator, IOAcceleratorES)
 class AGXDeviceUserClient : public IOUserClient {
     OSDeclareDefaultStructors(AGXDeviceUserClient)
     int slot = -1;
+    task_t task = TASK_NULL;
+    IOMemoryMap *window = nullptr;
     void giveBack();
 public:
+    bool initWithTask(task_t owningTask, void *securityToken, UInt32 type) APPLE_KEXT_OVERRIDE;
+    void free() APPLE_KEXT_OVERRIDE;
+    IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *arguments, IOExternalMethodDispatch *dispatch, OSObject *target,
+                            void *reference) APPLE_KEXT_OVERRIDE;
     bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
     void stop(IOService *provider) APPLE_KEXT_OVERRIDE;
     IOReturn clientClose() APPLE_KEXT_OVERRIDE;
@@ -95,6 +101,18 @@ IOReturn QemuMetalGrant::newUserClient(task_t owningTask, void *securityID, UInt
     return openClient(this, owningTask, securityID, type, handler);
 }
 
+bool AGXDeviceUserClient::initWithTask(task_t owningTask, void *securityToken, UInt32 type)
+{
+    slot = -1;
+    window = nullptr;
+    task = owningTask;
+    return IOUserClient::initWithTask(owningTask, securityToken, type);
+}
+void AGXDeviceUserClient::free()
+{
+    OSSafeReleaseNULL(window);
+    IOUserClient::free();
+}
 bool AGXDeviceUserClient::start(IOService *provider)
 {
     if (!IOUserClient::start(provider)) return false;
@@ -126,6 +144,23 @@ IOReturn AGXDeviceUserClient::clientClose()
 {
     giveBack();
     terminate();
+    return kIOReturnSuccess;
+}
+// Method 0 maps this client's slot into its process and returns the address and the size: IOConnectMapMemory64 is a kernel call that
+// WebKit's GPU process may not make.
+IOReturn AGXDeviceUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *arguments, IOExternalMethodDispatch *, OSObject *, void *)
+{
+    if (selector != 0 || !arguments || arguments->scalarInputCount || arguments->scalarOutputCount != 2) return kIOReturnBadArgument;
+    if (!window) {
+        IOMemoryDescriptor *memory = nullptr;
+        const IOReturn result = clientMemoryForType(0, nullptr, &memory);
+        if (result) return result;
+        window = memory->createMappingInTask(task, 0, static_cast<IOOptionBits>(kIOMapAnywhere) | static_cast<IOOptionBits>(kIOMapCopybackCache));
+        memory->release();
+        if (!window) return kIOReturnVMError;
+    }
+    arguments->scalarOutput[0] = window->getAddress();
+    arguments->scalarOutput[1] = window->getLength();
     return kIOReturnSuccess;
 }
 IOReturn AGXDeviceUserClient::clientMemoryForType(UInt32 type, IOOptionBits *options, IOMemoryDescriptor **memory)

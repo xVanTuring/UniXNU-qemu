@@ -5,7 +5,11 @@
 // properly. QemuMetalPlugin.mm installs it on the device and every frontend object, as QemuMetalCheck.mm does on this Mac.
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#import <objc/message.h>
 #import <objc/runtime.h>
+#include <dlfcn.h>
+#include <execinfo.h>
+#include <signal.h>
 #include <algorithm>
 #include <mutex>
 #include <set>
@@ -16,6 +20,8 @@ extern "C" {
 bool qemu_metal_answer(const char *selector, uint64_t *value);
 void qemu_metal_log(const char *format, ...) __attribute__((format(printf, 1, 2)));
 void qemu_metal_answer_gaps(Class cls);
+void qemu_metal_trace_base(Class device);
+void qemu_metal_watch_crashes(void);
 }
 
 namespace {
@@ -46,7 +52,27 @@ NSMethodSignature *gapSignature(id self, SEL, SEL selector) {
     const char *types = protocolTypes(selector);
     return [NSMethodSignature signatureWithObjCTypes:types ?: guess.c_str()];
 }
+// The target's own _MTLDevice makes what the frontend's device does not override: libraries, functions and pipelines of the base class,
+// which the frontend cannot use. Each such method runs as before, under another name, and the log says that it ran and what it returned.
+const char kBasePrefix[] = "qemuMetalBase_";
+bool baseForward(id self, NSInvocation *invocation) {
+    const char *name = sel_getName(invocation.selector);
+    SEL original = sel_registerName((std::string(kBasePrefix) + name).c_str());
+    if (!class_getInstanceMethod(object_getClass(self), original)) return false;
+    invocation.selector = original;
+    static unsigned lines;
+    const bool told = lines++ < 200;
+    if (told) qemu_metal_log("base: %s", name);
+    [invocation invoke];
+    NSMethodSignature *signature = invocation.methodSignature;
+    void *result = nullptr;
+    const bool object = signature.methodReturnType[0] == '@' && signature.methodReturnLength == sizeof result;
+    if (object) [invocation getReturnValue:&result];
+    if (told) qemu_metal_log("base: %s -> %s", name, !object ? "(no object)" : result ? object_getClassName((__bridge id)result) : "nil");
+    return true;
+}
 void gapForward(id self, SEL, NSInvocation *invocation) {
+    if (baseForward(self, invocation)) return;
     const char *name = sel_getName(invocation.selector);
     NSMethodSignature *signature = invocation.methodSignature;
     const NSUInteger length = signature.methodReturnLength;
@@ -73,4 +99,58 @@ void gapForward(id self, SEL, NSInvocation *invocation) {
 extern "C" void qemu_metal_answer_gaps(Class cls) {
     class_addMethod(cls, @selector(methodSignatureForSelector:), (IMP)gapSignature, "@24@0:8:16");
     class_addMethod(cls, @selector(forwardInvocation:), (IMP)gapForward, "v24@0:8@16");
+}
+
+extern "C" void qemu_metal_trace_base(Class device) {
+    for (Class base = class_getSuperclass(device); base && base != [NSObject class]; base = class_getSuperclass(base)) {
+        unsigned count = 0;
+        Method *methods = class_copyMethodList(base, &count);
+        for (unsigned i = 0; i < count; i++) {
+            const SEL selector = method_getName(methods[i]);
+            const char *name = sel_getName(selector);
+            if (strncmp(name, "new", 3) || !(strstr(name, "Library") || strstr(name, "Pipeline") || strstr(name, "Function"))) continue;
+            // Added only where the frontend's device has no method of its own.
+            if (!class_addMethod(device, selector, (IMP)_objc_msgForward, method_getTypeEncoding(methods[i]))) continue;
+            class_addMethod(device, sel_registerName((std::string(kBasePrefix) + name).c_str()), method_getImplementation(methods[i]),
+                            method_getTypeEncoding(methods[i]));
+        }
+        free(methods);
+    }
+}
+
+// A crash of a process with a device, into the Mac's log: the report the OS writes stays in the guest. Each frame is its image and the
+// offset in it, with the nearest exported name; the process then ends as it would have.
+namespace {
+void crashed(int number, siginfo_t *info, void *) {
+    signal(number, SIG_DFL);
+    void *frames[48];
+    const int count = backtrace(frames, 48);
+    qemu_metal_log("crash: signal %d at %p in %s", number, info ? info->si_addr : nullptr, getprogname());
+    for (int i = 0; i < count; i++) {
+        Dl_info image = {};
+        if (!dladdr(frames[i], &image) || !image.dli_fname) {qemu_metal_log("  #%d %p", i, frames[i]); continue;}
+        const char *leaf = strrchr(image.dli_fname, '/');
+        qemu_metal_log("  #%d %s+0x%lx %s+0x%lx", i, leaf ? leaf + 1 : image.dli_fname, (unsigned long)((char *)frames[i] - (char *)image.dli_fbase),
+                       image.dli_sname ?: "?", image.dli_saddr ? (unsigned long)((char *)frames[i] - (char *)image.dli_saddr) : 0ul);
+    }
+    raise(number);
+}
+void uncaught(NSException *exception) {
+    qemu_metal_log("exception: %s: %s", exception.name.UTF8String, exception.reason.UTF8String ?: "?");
+    unsigned i = 0;
+    for (NSNumber *address in exception.callStackReturnAddresses) {
+        Dl_info image = {};
+        void *frame = (void *)address.unsignedLongValue;
+        if (i++ > 24 || !dladdr(frame, &image) || !image.dli_fname) continue;
+        const char *leaf = strrchr(image.dli_fname, '/');
+        qemu_metal_log("  %s+0x%lx %s", leaf ? leaf + 1 : image.dli_fname, (unsigned long)((char *)frame - (char *)image.dli_fbase), image.dli_sname ?: "?");
+    }
+}
+}
+extern "C" void qemu_metal_watch_crashes(void) {
+    struct sigaction action = {};
+    action.sa_sigaction = crashed;
+    action.sa_flags = SA_SIGINFO | SA_RESETHAND;
+    for (int number : {SIGSEGV, SIGBUS, SIGABRT, SIGTRAP, SIGILL}) sigaction(number, &action, nullptr);
+    NSSetUncaughtExceptionHandler(uncaught);
 }

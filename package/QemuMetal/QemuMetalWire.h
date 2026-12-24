@@ -136,9 +136,15 @@ struct QMCommit {uint64_t queue, commandBuffer, offset, length;};
 // the preprocessor macros follow as NUL-terminated "NAME=VALUE" texts (macros of them). languageVersion 0 leaves the compiler's.
 struct QMSource {uint64_t offset, length, fastMath, languageVersion, macros;};
 struct QMStitched {uint64_t functions, graphs;};
-struct QMStitchGraph {uint64_t nameBytes, nodes, output, inlined;};
-struct QMStitchNode {uint64_t nameBytes, arguments, dependencies, listed;};
+// A graph: its name, its objects (the graph's attributes, and the input nodes of Core Image's kernels: buffers, textures, thread positions),
+// its nodes. Each object is a class of Metal's with its integer properties, made again on the Mac. output is QM_NONE for a graph that
+// returns nothing (a kernel).
+struct QMStitchGraph {uint64_t nameBytes, nodes, output, objects, kernel;};
+struct QMStitchObject {uint64_t classBytes, properties, attribute;};
+struct QMStitchProperty {uint64_t nameBytes, value;};
+struct QMStitchNode {uint64_t nameBytes, arguments, dependencies, listed, earlyReturn;};
 #define QM_STITCH_INPUT (1ull << 63)
+#define QM_STITCH_OBJECT (1ull << 62)      // an argument that is one of the graph's objects
 
 // ---- commands: QMCommandHeader, then the command's fields; bytes counts the header and is a multiple of 8 ----
 struct QMCommandHeader {uint32_t op, bytes;};

@@ -109,6 +109,8 @@ trust_cache_sha256 = [
 # stand-in that answers the state queries (no keybag, no passcode, nothing locked). Without it MKBEventsRegister fails,
 # liveactivitiesd crashes at every start, chronod waits on it and SpringBoard on chronod, so it never takes over the
 # display and the render server ignores every update.
+# no-lc=1: WebKit's processes and the application cryptex's daemons are refused by launch constraints otherwise, as their
+# binaries do not come from a personalized cryptex (zzyc-owner-skip-launch-constraints.patch).
 # offline-hid-input=1, offline-hid-home=1 and touch-hid=1 start ShengHidInput, as on sheng: a HID device with a
 # keyboard, the Home button and a touch screen, whose fingers package/TouchState.cpp publishes.
 kernel_args = [
@@ -137,6 +139,7 @@ kernel_args = [
   "offline-hid-input=1",
   "offline-hid-home=1",
   "touch-hid=1",
+  "no-lc=1",
 ]
 
 [payload.adt]

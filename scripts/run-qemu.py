@@ -13,10 +13,12 @@ import os
 from pathlib import Path
 import plistlib
 import re
+import shlex
 import shutil
 import socket
 import struct
 import subprocess
+import sys
 import tempfile
 import time
 import zlib
@@ -52,13 +54,17 @@ parser.add_argument('--metal', action='store_true',
                     help='give the guest a Metal device whose work runs on this Mac\'s GPU (package/QemuMetal): a 2 GiB '
                          'window unless --shared-window says otherwise, and qemu-metal-host serving it (build-qemu-metal.py '
                          'host), with its log in RUN_DIR/metal-host.log. The payload carries the plugin (build-qemu-metal.py guest)')
-parser.add_argument('--metal-clients', default='iconservicesagent',
+parser.add_argument('--metal-clients', default='iconservicesagent,CollectionsPoster,PosterBoard,WidgetRenderer_Default,com.apple.WebKit.GPU',
                     help='with --metal, the processes besides the render server that get a device, separated by commas (at most '
                          'eight at a time): the kernel grants each its connection, which its sandbox would refuse. Core Image '
                          'without Metal crashes the icon service, and Settings waits on it')
 parser.add_argument('--metal-verbose', action='store_true',
                     help='with --metal, log every request and command of the processes besides the render server (qemu-metal-host '
                          '--verbose for slots 1-8)')
+parser.add_argument('--net', choices=('none', 'local', 'user'), default='none',
+                    help='a VirtIO network card (package/VirtioNet.cpp, en0) on QEMU\'s user network. local: closed, only the test '
+                         'page of scripts/guest-page.py answers, at http://10.0.2.100/, and its requests go to RUN_DIR/page.log. '
+                         'user: the guest reaches the internet through this Mac and its address')
 parser.add_argument('--accel', choices=('tcg', 'hvf'), default='tcg',
                     help='tcg emulates a Cortex-A710; hvf runs the guest on this Mac\'s CPU (Hypervisor.framework). The '
                          'payload must be built for the same accelerator: UNIXNU_QEMU_ACCEL=hvf for hvf')
@@ -224,6 +230,15 @@ if args.os_root:
                 # The pointer and keyboard of the QEMU window for package/VirtioInput.cpp: a click and drag is a touch,
                 # Home or F1 is the Home button. QEMU sends its input to them once the driver has started them.
                 '-device', 'virtio-tablet-device', '-device', 'virtio-keyboard-device']
+if args.net != 'none':
+    if not args.os_root:
+        raise SystemExit('--net needs --os-root')
+    network = 'user,id=net0'
+    if args.net == 'local':
+        # restrict=on: nothing leaves QEMU but the forward below, which runs the page's script once per connection.
+        page = shlex.join([sys.executable, str(ROOT / 'scripts/guest-page.py'), str(out / 'page.log')])
+        network += ',restrict=on,guestfwd=tcp:10.0.2.100:80-cmd:' + page.replace(',', ',,')
+    command += ['-netdev', network, '-device', 'virtio-net-device,netdev=net0']
 (out / 'command.txt').write_text(' '.join(str(part) for part in command) + '\n')
 hosts = []
 if args.metal:

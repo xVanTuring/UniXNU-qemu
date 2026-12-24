@@ -660,13 +660,46 @@ static void handle(uint32_t op, const std::vector<unsigned char> &in, Out &out) 
         for (uint64_t g = 0; g < header.graphs; g++) {
             const QMStitchGraph graph = *(const QMStitchGraph *)take(sizeof(QMStitchGraph));
             NSString *name = @((const char *)take(graph.nameBytes));
-            if (graph.output >= graph.nodes) refuse("stitching output node out of range");
+            if (graph.output != QM_NONE && graph.output >= graph.nodes) refuse("stitching output node out of range");
+            NSMutableArray *objects = [NSMutableArray array], *attributes = [NSMutableArray array];
+            for (uint64_t o = 0; o < graph.objects; o++) {
+                const QMStitchObject fields = *(const QMStitchObject *)take(sizeof(QMStitchObject));
+                NSString *className = @((const char *)take(fields.classBytes));
+                // Metal's stitching classes only: the name comes from the guest.
+                Class cls = [className hasPrefix:@"MTLFunctionStitching"] ? NSClassFromString(className) : nil;
+                id made = [cls new];
+                if (!made) refuse([NSString stringWithFormat:@"stitching object %@", className].UTF8String);
+                NSMutableString *text = [NSMutableString string];
+                for (uint64_t p = 0; p < fields.properties; p++) {
+                    const QMStitchProperty property = *(const QMStitchProperty *)take(sizeof(QMStitchProperty));
+                    NSString *key = @((const char *)take(property.nameBytes));
+                    [text appendFormat:@" %@=%llu", key, property.value];
+                    @try {
+                        [made setValue:@(property.value) forKey:key];
+                    } @catch (NSException *exception) {
+                        note("stitching object %s has no %s here", className.UTF8String, key.UTF8String);
+                    }
+                }
+                if (gVerbose) note("  stitching %s %s%s", fields.attribute ? "attribute" : "input", className.UTF8String, text.UTF8String);
+                [objects addObject:made];
+                if (fields.attribute) [attributes addObject:made];
+            }
+            // iPadOS 17 tells a kernel by the graph's class, this Mac's Metal by an attribute.
+            if (graph.kernel) {
+                id kernel = [NSClassFromString(@"MTLFunctionStitchingAttributeKernel") new];
+                if (!kernel) refuse("no stitched kernels on this Mac");
+                [attributes addObject:kernel];
+            }
             NSMutableArray<MTLFunctionStitchingFunctionNode *> *nodes = [NSMutableArray array], *listed = [NSMutableArray array];
             std::vector<std::vector<uint64_t>> arguments, dependencies;
             for (uint64_t n = 0; n < graph.nodes; n++) {
                 const QMStitchNode node = *(const QMStitchNode *)take(sizeof(QMStitchNode));
-                MTLFunctionStitchingFunctionNode *made = [[MTLFunctionStitchingFunctionNode alloc] initWithName:@((const char *)take(node.nameBytes))
+                // iPadOS 17's node that ends the kernel early is a subclass with a flag, which this Mac's Metal still has.
+                Class nodeClass = node.earlyReturn ? NSClassFromString(@"MTLFunctionStitchingFunctionNodeSPI") : [MTLFunctionStitchingFunctionNode class];
+                if (!nodeClass) refuse("no early return node");
+                MTLFunctionStitchingFunctionNode *made = [(MTLFunctionStitchingFunctionNode *)[nodeClass alloc] initWithName:@((const char *)take(node.nameBytes))
                                                                                                       arguments:@[] controlDependencies:@[]];
+                if (node.earlyReturn) [made setValue:@YES forKey:@"isEarlyReturn"];
                 arguments.emplace_back();
                 for (uint64_t a = 0; a < node.arguments; a++) arguments.back().push_back(word());
                 dependencies.emplace_back();
@@ -678,7 +711,10 @@ static void handle(uint32_t op, const std::vector<unsigned char> &in, Out &out) 
                 NSMutableArray *nodeArguments = [NSMutableArray array];
                 for (uint64_t a : arguments[n]) {
                     if (a & QM_STITCH_INPUT) [nodeArguments addObject:[[MTLFunctionStitchingInputNode alloc] initWithArgumentIndex:a & ~QM_STITCH_INPUT]];
-                    else if (a < graph.nodes) [nodeArguments addObject:nodes[a]];
+                    else if (a & QM_STITCH_OBJECT) {
+                        if ((a & ~QM_STITCH_OBJECT) >= objects.count) refuse("stitching object out of range");
+                        [nodeArguments addObject:objects[a & ~QM_STITCH_OBJECT]];
+                    } else if (a < graph.nodes) [nodeArguments addObject:nodes[a]];
                     else refuse("stitching argument out of range");
                 }
                 NSMutableArray *nodeDependencies = [NSMutableArray array];
@@ -689,8 +725,8 @@ static void handle(uint32_t op, const std::vector<unsigned char> &in, Out &out) 
                 nodes[n].arguments = nodeArguments;
                 nodes[n].controlDependencies = nodeDependencies;
             }
-            NSArray *attributes = graph.inlined ? @[[MTLFunctionStitchingAttributeAlwaysInline new]] : @[];
-            [graphs addObject:[[MTLFunctionStitchingGraph alloc] initWithFunctionName:name nodes:listed outputNode:nodes[graph.output]
+            [graphs addObject:[[MTLFunctionStitchingGraph alloc] initWithFunctionName:name nodes:listed
+                                                                           outputNode:graph.output == QM_NONE ? nil : nodes[graph.output]
                                                                            attributes:attributes]];
         }
         MTLStitchedLibraryDescriptor *descriptor = [MTLStitchedLibraryDescriptor new];
