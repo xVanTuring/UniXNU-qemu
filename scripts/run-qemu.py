@@ -194,8 +194,8 @@ command = [qemu, '-M', 'virt,virtualization=off,secure=off,gic-version=3', '-acc
            '-drive', f'if=pflash,format=raw,readonly=on,file={code}', '-drive', f'if=pflash,format=raw,file={variables}',
            '-drive', f'if=none,id=esp,format=raw,readonly=on,file=fat:{esp}', '-device', 'virtio-blk-pci,drive=esp',
            '-device', 'ramfb', '-device', 'qemu-xhci', '-device', 'usb-kbd', '-nic', 'none',
-           # A cocoa window scales the 800x600 frame buffer to its size (drag its corner, or View > Zoom To Fit) and
-           # keeps the Mac pointer visible: with the absolute tablet QEMU would hide it, and iPadOS draws none for a
+           # A cocoa window scales the frame buffer to its size (package/QemuWindow gives it one; drag its corner for
+           # another, or View > Zoom To Fit) and keeps the Mac pointer visible: with the absolute tablet QEMU would hide it, and iPadOS draws none for a
            # touch screen.
            '-display', args.display + (',zoom-to-fit=on,show-cursor=on' if args.display == 'cocoa' else ''), '-no-reboot',
            '-serial', f'file:{out / "serial.log"}', '-qmp', f'unix:{sock},server=on,wait=off']
@@ -274,7 +274,10 @@ if args.metal:
         sources = [part for pair in zip(('--back', '--front'), args.camera.split(',')) for part in pair if pair[1]]
         hosts.append(subprocess.Popen([str(metal_host.with_name('qemu-camera-host')), '--window', str(shared_ram), *sources],
                                       stderr=open(out / 'camera-host.log', 'w')))
-process = subprocess.Popen([str(part) for part in command], stdout=open(out / 'qemu.log', 'w'), stderr=subprocess.STDOUT)
+# A window of a useful size (package/QemuWindow), where the library is built.
+fitter = ROOT / 'build/qemu-metal/qemu-window.dylib'
+environment = dict(os.environ, DYLD_INSERT_LIBRARIES=str(fitter)) if args.display == 'cocoa' and fitter.exists() else None
+process = subprocess.Popen([str(part) for part in command], stdout=open(out / 'qemu.log', 'w'), stderr=subprocess.STDOUT, env=environment)
 
 
 def png(ppm, target):
