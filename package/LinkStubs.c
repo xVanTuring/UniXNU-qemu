@@ -107,3 +107,12 @@ STUB int boot_progress_pulse_anchor(uintptr_t address, uint64_t bytes, unsigned 
   (void)row;
   return 0;
 }
+
+// NativeHidInput takes the power and volume buttons from the board's button driver, which registers here. This board has
+// none: the sink is dropped and report 2 only carries Home.
+void native_buttons_set_sink(void (*sink)(void *, uint32_t), void *context);
+STUB void native_buttons_set_sink(void (*sink)(void *, uint32_t), void *context)
+{
+  (void)sink;
+  (void)context;
+}
