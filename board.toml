@@ -33,8 +33,8 @@ archives = [
   "build-corecrypto-14.py --namespace",
   "build-arm-driver.py ArmDTPlatform",
   "build-arm-driver.py ArmCpu",
-  "build-arm-driver.py NativeAES",
-  "build-native-aes-bindings.py",
+  "build-arm-driver.py SoftwareAES",
+  "build-software-aes-bindings.py",
   "build-libpthread-kernel.py",
   "build-mockfs-fixture.py",
   "build-link-stubs.py",
@@ -43,7 +43,7 @@ archives = [
 
 # The same original kernelcache and prelink selection as the boards: the target image is the same.
 [kernel.prelink]
-tool = "kits/NativePrelink/emit_prelink.py"
+tool = "kits/XnuPrelink/emit_prelink.py"
 kernel = "build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/mach.development.bcm2837.unstripped.noctf"
 kernelcache_sha256 = "f18b4df865405f2a287b84977d7aca745e056d656d9fc9df1662970ce2969de7"
 slide = "-0x1000000"
@@ -96,18 +96,20 @@ trust_cache_sha256 = [
   "7416ca4f8377146626bb284e2133c76bee6cb4e3ee0af5d648b186235a7323a7",
   "8900d6a93d7a59ce1a872a5c081e559f4240a218f97e12d44d22dda46644d68f",
 ]
-# The arguments of UniXNU-pipa. sheng-pmgr=2 publishes the original PMGR nub through the bridge;
+# The arguments of UniXNU-pipa. pmgr=2 publishes the original PMGR nub through the bridge;
 # -apfs_shared_datavolume, as on sheng, lets the user-management stack use the one Data volume of qemu_root_defconfig.
 # The offline-* arguments start qemu_root_defconfig's display, with the values of sheng's board.toml: load
 # IOMobileGraphicsFamily, create the display (offline-legacy-register), publish it under /arm-io as the system display
 # (phase 4) on the UEFI frame buffer (gop), at one frame-buffer pixel per point (unit-scale=1), with firmware-powered
 # power management, swap validation, the CPU copy to the frame buffer and retirement of each copied frame. Under
 # qemu_defconfig there is no display, and offline-legacy-register reaches the no-op of package/LinkStubs.c.
-# offline-key-events=1 and sheng-aks=1 start NativeKeyStoreEvents from the same archive, as on sheng: an AppleKeyStore
+# vsync=60 and dpu-scanout=0: the display driver otherwise paces the render server at 120 Hz and looks for display pipes to
+# scan out from.
+# offline-key-events=1 and aks=1 start AppleKeyStoreState from the same archive, as on sheng: an AppleKeyStore
 # stand-in that answers the state queries (no keybag, no passcode, nothing locked). Without it MKBEventsRegister fails,
 # liveactivitiesd crashes at every start, chronod waits on it and SpringBoard on chronod, so it never takes over the
 # display and the render server ignores every update.
-# offline-hid-input=1, offline-hid-home=1 and sheng-touch-hid=1 start NativeHidInput, as on sheng: a HID device with a
+# offline-hid-input=1, offline-hid-home=1 and touch-hid=1 start ShengHidInput, as on sheng: a HID device with a
 # keyboard, the Home button and a touch screen, whose fingers package/TouchState.cpp publishes.
 kernel_args = [
   "-apfs_shared_datavolume",
@@ -116,7 +118,7 @@ kernel_args = [
   "debug=0x14e",
   "kt_fixed_zones=120",
   "armcpu-diagnostics=1",
-  "sheng-pmgr=2",
+  "pmgr=2",
   "-no_slto_panic",
   "ml-timeout-lock-panic-scale=40",
   "offline-mobile-graphics-load=1",
@@ -128,11 +130,13 @@ kernel_args = [
   "offline-legacy-validate=1",
   "offline-legacy-transfer=1",
   "offline-legacy-cpu-present=1",
+  "vsync=60",
+  "dpu-scanout=0",
   "offline-key-events=1",
-  "sheng-aks=1",
+  "aks=1",
   "offline-hid-input=1",
   "offline-hid-home=1",
-  "sheng-touch-hid=1",
+  "touch-hid=1",
 ]
 
 [payload.adt]
@@ -140,7 +144,8 @@ tool = "scripts/make-qemu-adt.py"
 chip_id = "207"
 owned_memory_size = "0x100000000"    # 4 GiB, as on pipa
 root_match_volume_uuid = "04769D26-2CA0-4825-B443-E2E5F88300F2"
-cpu_regs = "0"                       # one CPU
+# Four CPUs in the tree. ArmCpu starts the others only under smp=1, which run-qemu.py --smp adds.
+cpu_regs = "0,1,2,3"
 packed_data_ramdisk = true
 ipad_identity = true
 unique_chip_id = "required"          # .cache/platform-seed holds the one this checkout uses

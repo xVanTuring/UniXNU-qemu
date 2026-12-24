@@ -62,7 +62,12 @@ parser.add_argument('--metal-verbose', action='store_true',
 parser.add_argument('--accel', choices=('tcg', 'hvf'), default='tcg',
                     help='tcg emulates a Cortex-A710; hvf runs the guest on this Mac\'s CPU (Hypervisor.framework). The '
                          'payload must be built for the same accelerator: UNIXNU_QEMU_ACCEL=hvf for hvf')
+parser.add_argument('--smp', type=int, default=None, metavar='N',
+                    help='CPUs of the guest, up to the count of the payload\'s device tree (board.toml cpu_regs); more than one '
+                         'adds smp=1 and armcpu-self-ipi=1 to the kernel arguments. Default: 4 for --os-root under hvf, else 1')
 args = parser.parse_args()
+if args.smp is None:
+    args.smp = 4 if args.os_root and args.accel == 'hvf' else 1
 if args.native_user and args.os_root:
     parser.error('--native-user boots from md0; leave out --os-root')
 if args.metal and not args.shared_window:
@@ -126,6 +131,16 @@ if timebase != expected:
     raise SystemExit(f'the payload\'s device tree has a {timebase} Hz timebase, {args.accel} needs {expected} Hz: rebuild '
                      f'the payload with UNIXNU_QEMU_ACCEL={args.accel}')
 
+described = sum(re.fullmatch(r'cpu\d+', child[0]) is not None for child in node(tree, 'cpus')[2])
+if not 1 <= args.smp <= described:
+    raise SystemExit(f'--smp {args.smp}: the payload\'s device tree describes {described} CPUs (board.toml cpu_regs)')
+if args.smp > 1:
+    # The secondary CPUs start through PSCI CPU_ON (ArmCpu), which QEMU answers on the hvc conduit. XNU sends a CPU no IPI
+    # until it has taken one, so each sends itself the first (armcpu-self-ipi=1); without it no IPI is ever sent, and the
+    # CPUs spin on tens of thousands of timer interrupts a second instead.
+    config = config.replace('args = "', 'args = "smp=1 armcpu-self-ipi=1 ', 1)
+    (esp / 'EFI/UniXNU/unixnu.toml').write_text(config)
+
 fixture = ROOT / 'build/native-user-fixture'
 if args.native_user:
     # The test process is the whole md0 image (a single Mach-O, which mockfs serves as /sbin/launchd); its own trust
@@ -153,7 +168,7 @@ with variables.open('wb') as f:
 sock = work / 'qmp.sock'
 command = [qemu, '-M', 'virt,virtualization=off,secure=off,gic-version=3', '-accel', args.accel,
            '-cpu', 'cortex-a710' if args.accel == 'tcg' else 'host',
-           '-m', str(MEMORY_MIB), '-smp', '1',
+           '-m', str(MEMORY_MIB), '-smp', str(args.smp),
            '-drive', f'if=pflash,format=raw,readonly=on,file={code}', '-drive', f'if=pflash,format=raw,file={variables}',
            '-drive', f'if=none,id=esp,format=raw,readonly=on,file=fat:{esp}', '-device', 'virtio-blk-pci,drive=esp',
            '-device', 'ramfb', '-device', 'qemu-xhci', '-device', 'usb-kbd', '-nic', 'none',
@@ -173,7 +188,7 @@ if args.shared_window:
     command[at + 1] = str(MEMORY_MIB + args.shared_window)
     command += ['-object', f'memory-backend-ram,id=ram0,size={MEMORY_MIB}M',
                 '-object', f'memory-backend-file,id=ram1,size={args.shared_window}M,mem-path={shared_ram},share=on',
-                '-numa', 'node,nodeid=0,cpus=0,memdev=ram0', '-numa', 'node,nodeid=1,memdev=ram1',
+                '-numa', f'node,nodeid=0,cpus=0-{args.smp - 1},memdev=ram0', '-numa', 'node,nodeid=1,memdev=ram1',
                 # package/SharedWindow.cpp finds the window here: BASE:SIZE:MODE in hexadecimal.
                 '-fw_cfg', f'name=opt/org.unixnu/shared-window,string={SHARED_WINDOW:x}:{args.shared_window << 20:x}:'
                            f'{args.shared_window_cache}']

@@ -4,7 +4,7 @@
 No UniXNU or UniXNU-sheng script produces them:
 
 - The candidate: the kernel step's kernel.macho and its prelink plan, under the name the audit reads
-  (build/native-prelink/native-owner-mobile-graphics-candidate.*). The audit accepts it by the digest of the original
+  (build/xnu-prelink/native-owner-mobile-graphics-candidate.*). The audit accepts it by the digest of the original
   IOMobileGraphicsFamily code, which is the same in every kernel of this IPSW.
 - The observation of the original class: gdb-stop.py boots the candidate from the payload with
   offline-mobile-graphics-load=1, which loads IOMobileGraphicsFamily from bsd_init. From bsd_init on it stops at
@@ -25,7 +25,7 @@ from qemu_esp import ROOT, WORK, stage
 kernel = WORK / 'kernel/kernel.macho'
 if not kernel.is_file():
     raise SystemExit(f'{kernel} missing (unixnu build kernel)')
-candidate = ROOT / 'build/native-prelink/native-owner-mobile-graphics-candidate.macho'
+candidate = ROOT / 'build/xnu-prelink/native-owner-mobile-graphics-candidate.macho'
 candidate.parent.mkdir(parents=True, exist_ok=True)
 shutil.copyfile(kernel, candidate)
 shutil.copyfile(kernel.with_suffix('.json'), candidate.with_suffix('.json'))

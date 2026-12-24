@@ -6,6 +6,12 @@ commit = "933f9360f1b70dfbda5548386a3d65e0358b4f7d"
 [source."IOStorageFamily"]
 commit = "e45fbe30a7879e0b16e26dddb78538f1b00e0bff"
 
+[source."QemuMetalFrontend"]
+commit = "6dcd4cbb69eb5625988706de42aa8ad3009b8ee7"
+
+[source."ShengHidInput"]
+commit = "d28309218dc11839d1478d384dcc5bdfc5d3563c"
+
 [source."corecrypto-2023"]
 commit = "11fba65b12d8830630e248dfa8344caf8b065f26"
 

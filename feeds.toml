@@ -17,3 +17,19 @@ kind = "refer"
 git = "https://github.com/apple-oss-distributions/dyld.git"
 ref = "dyld-1165.3"
 commit = "a571176e8e00c47e95b95e3156820ebec0cbd5e6"
+
+# The touch and Home HID device. UniXNU's components.toml catalogs it (this revision) but no longer carries it as a submodule.
+[[source]]
+name = "ShengHidInput"
+kind = "driver"
+git = "https://github.com/UniXNU/ShengHidInput.git"
+commit = "d28309218dc11839d1478d384dcc5bdfc5d3563c"
+
+# The Metal frontend that package/QemuMetal implements the bridge ABI of (bridge/NativeMetalObjects.h). UniXNU's own
+# AdrenoMetal has since grown about a hundred bridge calls for the Adreno driver and is deprecated there, so this board
+# keeps the revision its bridge was written against.
+[[source]]
+name = "QemuMetalFrontend"
+kind = "driver"
+git = "https://github.com/UniXNU/AdrenoMetal.git"
+commit = "6dcd4cbb69eb5625988706de42aa8ad3009b8ee7"

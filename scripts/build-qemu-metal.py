@@ -11,7 +11,7 @@
                                    /private/var/ngpu/addons (the kernel's addon mount, sheng-gpu-addon=1) and the render server's
                                    framebuffer preferences
 
-Output stays under build/qemu-metal. The frontend is UniXNU's (drivers/NativeMetal/NativeBridgeMetalFrontend.mm), unchanged; only
+Output stays under build/qemu-metal. The frontend is UniXNU's (drivers/QemuMetalFrontend/NativeBridgeMetalFrontend.mm), unchanged; only
 the bridge under it (bridge/NativeMetalObjects.h) is this board's.
 """
 import hashlib
@@ -30,7 +30,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 KIT = ROOT / 'kits/qemu/QemuMetal'
-METAL = ROOT / 'drivers/NativeMetal'
+METAL = ROOT / 'drivers/QemuMetalFrontend'
 OUT = ROOT / 'build/qemu-metal'
 FLAGS = ['-std=c++17', '-O1', '-g', '-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter', '-Wno-deprecated-declarations']
 

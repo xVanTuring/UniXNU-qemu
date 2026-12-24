@@ -13,10 +13,10 @@ Run in the build tree after "unixnu build package kernel payload" with qemu_defc
    in .cache/firmware/owner-data.
 5. build-owner-systemos-policy.py: the same for the SystemOS image, under the same key.
 6. build-verified-root-probe.py --component os --include-systemos: both policies and the verifier as a kernel archive.
-7. NativeVirtioBlock in verified mode, picking the policy by disk size, and NativeRamBlock, each with its
+7. VirtioMmioBlock in verified mode, picking the policy by disk size, and RamBlock, each with its
    original-class bindings.
 8. The Data seed grown to 1 GiB and packed for DarwinBoot (DBRDISK1). 32 MiB fills up within two minutes of the
-   userland (backboardd then crashes with ENOSPC). NativeRamBlock keeps a seed of up to 2 GiB in memory and allocates
+   userland (backboardd then crashes with ENOSPC). RamBlock keeps a seed of up to 2 GiB in memory and allocates
    a page on its first write; a larger one waits for sheng's UFS store before it accepts writes. UniXNU's
    seed-data-grow.py makes 3 GiB and more only, so the container is grown here the same way. SpringBoard's
    preferences in the seed keep the display on: without input, iPadOS turns it off half a minute after the welcome
@@ -85,14 +85,14 @@ if not (ROOT / 'build/verified-root-os-xnu-bundle/libVerifiedRootProbe.a').is_fi
     # ios-obj, and the probe compiles with -Werror, so a missing include directory stops it.
     (ROOT / 'build/xnu/ios-obj/EXPORT_HDRS/libsa').mkdir(parents=True, exist_ok=True)
     step(ROOT / 'scripts/build-verified-root-probe.py', '--component', 'os', '--include-systemos')
-if not (ROOT / 'build/native-virtio-block-verified-bundle/libNativeVirtioBlock.a').is_file():
-    step(ROOT / 'scripts/build-arm-driver.py', 'NativeVirtioBlock', '--verified-root', '--verified-root-bundle')
-    step(ROOT / 'scripts/build-native-virtio-bindings.py', '--component', 'NativeVirtioBlock',
-         '--directory', ROOT / 'build/native-virtio-block-verified-bundle')
-if not (ROOT / 'build/native-ram-block/libNativeRamBlock.a').is_file():
-    step(ROOT / 'scripts/build-arm-driver.py', 'NativeRamBlock')
-    step(ROOT / 'scripts/build-native-virtio-bindings.py', '--component', 'NativeRamBlock',
-         '--directory', ROOT / 'build/native-ram-block')
+if not (ROOT / 'build/virtio-mmio-block-verified-bundle/libVirtioMmioBlock.a').is_file():
+    step(ROOT / 'scripts/build-arm-driver.py', 'VirtioMmioBlock', '--verified-root', '--verified-root-bundle')
+    step(ROOT / 'scripts/build-virtio-mmio-bindings.py', '--component', 'VirtioMmioBlock',
+         '--directory', ROOT / 'build/virtio-mmio-block-verified-bundle')
+if not (ROOT / 'build/ram-block/libRamBlock.a').is_file():
+    step(ROOT / 'scripts/build-arm-driver.py', 'RamBlock')
+    step(ROOT / 'scripts/build-virtio-mmio-bindings.py', '--component', 'RamBlock',
+         '--directory', ROOT / 'build/ram-block')
 seed = data / 'owner-data-1g.dbr'
 if not seed.is_file():
     raw = data / 'owner-data-1g.raw'

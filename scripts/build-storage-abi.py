@@ -5,14 +5,14 @@ UniXNU's audit-storage-interface.py reads three inputs that no UniXNU script pro
 them from this board's own kernel, then runs the audit unchanged:
 
 - The candidate: the kernel step's kernel.macho and its prelink plan, under the name the audit reads
-  (build/native-prelink/native-apfs-load-positive.*). The original kexts sit at the same addresses in every kernel
+  (build/xnu-prelink/native-apfs-load-positive.*). The original kexts sit at the same addresses in every kernel
   of this IPSW, so bindings taken from it hold for later kernels.
 - The live observation: gdb-stop.py boots the candidate from the payload with offline-apfs-load=1, which loads APFS
   and with it IOStorageFamily, stops at native_apfs_probe_checkpoint and reads the two metaclasses and the
   translation registers (build/darwinboot-storage-native-metadata/gdb-stop.json).
 - The metaclass layout: the OSMetaClass member offsets from the DWARF of the kernel's own OSMetaClass.cpo, derived
   as audit-aes-interface.py does. That audit needs a macOS KDK, so its output file is written here with the layout
-  only, for the storage audit, and removed afterwards: build-native-aes-bindings.py would bind from it instead of
+  only, for the storage audit, and removed afterwards: build-software-aes-bindings.py would bind from it instead of
   from its recorded result.
 
 Run in the build tree after "unixnu build kernel" and "unixnu build payload". Takes a few minutes under TCG.
@@ -39,7 +39,7 @@ if not refer.is_dir():
     refer.parent.mkdir(exist_ok=True)
     refer.symlink_to(fetched[0])
 
-candidate = ROOT / 'build/native-prelink/native-apfs-load-positive.macho'
+candidate = ROOT / 'build/xnu-prelink/native-apfs-load-positive.macho'
 candidate.parent.mkdir(parents=True, exist_ok=True)
 shutil.copyfile(kernel, candidate)
 shutil.copyfile(kernel.with_suffix('.json'), candidate.with_suffix('.json'))

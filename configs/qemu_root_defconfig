@@ -40,8 +40,12 @@ CONFIG_XNU_NATIVE_LEGACY_DISPLAY=y
 
 # Run the archive builders of board.toml ([kernel] archives) before the link; UniXNU asks for this since 5e782ac.
 CONFIG_XNU_BUILD_ARCHIVES=y
+# The OS and SystemOS volumes of the image, as in UniXNU's OS profile ipados-17.7.11-21H461 ([root]); the boot manifest names them.
+CONFIG_XNU_OWNER_ROOT_VOLUME_UUID="04769D26-2CA0-4825-B443-E2E5F88300F2"
+CONFIG_XNU_OWNER_CACHE_VOLUME_UUID="8846FE78-2910-4297-AF97-D59BB6F8FC16"
+
 CONFIG_XNU_CRYPTO_BOOTSTRAP="prelinked"
-CONFIG_XNU_NATIVE_VIRTIO_BLOCK_ARCHIVE="{tree}/build/native-virtio-block-verified-bundle/libNativeVirtioBlock.a"
+CONFIG_XNU_NATIVE_VIRTIO_BLOCK_ARCHIVE="{tree}/build/virtio-mmio-block-verified-bundle/libVirtioMmioBlock.a"
 CONFIG_XNU_VERIFIED_ROOT_ARCHIVE="{tree}/build/verified-root-os-xnu-bundle/libVerifiedRootProbe.a"
 # No-op hooks for probes of the left-out components (scripts/build-link-stubs.py).
 CONFIG_XNU_EXTRA_LD_ARCHIVES="{tree}/build/link-stubs/libLinkStubs.a"

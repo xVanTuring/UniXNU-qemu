@@ -7,7 +7,7 @@ NativeKeyStoreEvents, sheng's HidInputProbe.cpp and NativeHidInput, and this boa
 that sheng's touch panel probe would define), VirtioInput.cpp (QEMU's VirtIO tablet and keyboard) and SharedWindow.cpp
 (the memory window shared with the Mac). The original-class checks and bindings are unchanged. Its inputs come
 from build-display-abi.py (the reference candidate and the observation of the original class); UniXNU's
-build-native-hid-input.py gets the kernel step's kernel as its reference candidate, which carries the same original
+build-sheng-hid-input.py gets the kernel step's kernel as its reference candidate, which carries the same original
 IOHIDFamily as every kernel of this IPSW.
 """
 import hashlib
@@ -17,7 +17,8 @@ import struct
 import subprocess
 import sys
 ROOT=Path(__file__).resolve().parents[1];OUT=ROOT/'build/native-legacy-display';OUT.mkdir(parents=True,exist_ok=True)
-sys.path.insert(0,str(ROOT/'kits/NativePrelink'))
+sys.path.insert(0,str(ROOT/'kits/XnuPrelink'))
+from kernel_target import TRIPLE
 from native_prelink import macho,backed_offset,exports
 def run(cmd,**kw):return subprocess.check_output([str(x) for x in cmd],timeout=90,**kw)
 def require(v,why):
@@ -35,6 +36,14 @@ header='''// SPDX-License-Identifier: BSD-2-Clause-Patent
 #include <IOKit/IOService.h>
 #include <libkern/libkern.h>
 struct OriginalLegacySwapRequest;
+// Original state request (skip/requested and skip/powered word pairs, then the changed flag) taken by the state setter.
+struct OriginalLegacyStateRequest {uint32_t skipRequested,requested,skipPowered,powered;uint8_t changed;uint8_t pad[11];};
+// Original field offsets: vsync client queue in the display; rectangles, layer masks (updated, disabled, background),
+// options, dimensions and surfaces in a swap request.
+static constexpr unsigned kLegacyVsyncClients=5592;
+static constexpr unsigned kRequestRect0=17,kRequestRect1=81,kRequestMasks=792,kRequestOptions=804,kRequestDims=816,kRequestSurfaces=2624;
+// Backend leaves: pure original slots the owned backend implements only as guards.
+#define NATIVE_LEGACY_LEAVES(LEAF) LEAF(211) LEAF(245) LEAF(246) LEAF(306) LEAF(307) LEAF(338) LEAF(345)
 class IOMobileFramebufferLegacy : public IOService {
  OSDeclareAbstractStructors(IOMobileFramebufferLegacy)
  unsigned char originalPrivate[0x18a0-sizeof(IOService)];
@@ -48,6 +57,12 @@ public:
  const OriginalLegacySwapRequest *pendingSwapRequest() const {
   const OriginalLegacySwapRequest *request=nullptr;
   memcpy(&request,reinterpret_cast<const unsigned char *>(this)+5480,sizeof(request));return request;
+ }
+ // The request queued behind this one: the next pointer of the tail queue below.
+ const OriginalLegacySwapRequest *queuedAfter(const OriginalLegacySwapRequest *request) const {
+  if(!request)return nullptr;
+  const OriginalLegacySwapRequest *next=nullptr;
+  memcpy(&next,reinterpret_cast<const unsigned char *>(request)+2960,sizeof(next));return next;
  }
  // The real normal scanout backend removes its pending head before calling
  // slot 295. Slot 312 is a discard path (terminal state 8), not presentation.
@@ -90,6 +105,8 @@ for i in range(168,358):
     elif i==249:header+=' virtual void getDisplayDimensions(uint32_t *,uint32_t *);\n'
     elif i==290:header+=' virtual void kickSwapQueue();\n'
     elif i==296:header+=' virtual bool validateSwap(const OriginalLegacySwapRequest *);\n'
+    elif i==354:header+=' virtual int applyStateRequest(OriginalLegacyStateRequest *,bool);\n'
+    elif i==301:header+=' virtual bool getRefreshAttributes(uint64_t *,bool);\n'
     elif i==295:header+=' virtual void completeCurrentSwap();\n'
     elif i==337:header+=' virtual IOReturn collectCompletionReports(uint32_t,void *,uint32_t *,uint32_t)=0;\n'
     elif i==288:header+=' virtual bool startHardware();\n'
@@ -113,9 +130,9 @@ for segment in image['segments']:
                 if bits>>27&1 and bits>>28==0 and bits>>25&3==3:relocations[sec['va']+offset]=symbols[bits&0xffffff][0]
 compiled=[relocations.get(vtable+16+i*8) for i in range(358)]
 require(all(compiled) and vtable+16+358*8 not in relocations,'Exact owned 358-entry vtable')
-candidate=ROOT/'build/native-prelink/native-owner-mobile-graphics-candidate.macho'
+candidate=ROOT/'build/xnu-prelink/native-owner-mobile-graphics-candidate.macho'
 if not candidate.exists():  # pruned: same fallback as scripts/audit-mobile-graphics-legacy.py (identical original family executable)
-    later=sorted((ROOT/'build/native-prelink').glob('native-owner-ufs-cpu-desktop-*-candidate.macho'),key=lambda f:f.stat().st_mtime)
+    later=sorted((ROOT/'build/xnu-prelink').glob('native-owner-ufs-cpu-desktop-*-candidate.macho'),key=lambda f:f.stat().st_mtime)
     require(later,'No reference candidate available');candidate=later[-1]
 old=candidate.read_bytes();old_image=macho(old)
 names={n:v for v,group in exports(old,old_image).items() for n in group}
@@ -125,16 +142,20 @@ bindings={'__ZN25IOMobileFramebufferLegacyC2EPK11OSMetaClass':0xfffffff0057865cc
           '__ZN25IOMobileFramebufferLegacyD2Ev':0xfffffff005786618,
           '__ZN25IOMobileFramebufferLegacy10gMetaClassE':0xfffffff006b35940,
           '__ZTV25IOMobileFramebufferLegacy':int(audit['legacy_vptr'],16)-16}
+# Slot 44 is IORegistryEntry::setProperties in the kernel's own IOService table, so its prototype is the kernel's in every subclass.
+# The original class has an implementation of its own there, which the owned one calls through the original table (-fapple-kext).
+require(struct.unpack('<Q',read(names['__ZTV9IOService']+16+44*8,8))[0]==names['__ZN15IORegistryEntry13setPropertiesEP8OSObject'],
+        'Slot 44 is setProperties')
 owned=[];native=[]
 for i,name in enumerate(compiled):
     expected=int(methods[i]['address'],16)
     if name.startswith(('__ZN19NativeLegacyDisplay','__ZNK19NativeLegacyDisplay')):
-        owned.append(i);require(i in (0,1,7,14,84,86,87,141,155,184,188,288,290,296) or i in pure,'Only qualified own methods and guarded leaves override')
+        owned.append(i);require(i in (0,1,7,14,44,84,86,87,141,155,184,188,288,290,296,301) or i in pure,'Only qualified own methods and guarded leaves override')
     elif '25IOMobileFramebufferLegacy' in name:
         require(i not in pure,'No unresolved original abstract backend target');bindings[name]=expected
     else:
         require(i<168 and names.get(name)==expected,'Actual inherited native base symbol '+str(i));native.append(i)
-require(owned==sorted([0,1,7,14,84,86,87,141,155,184,188,288,290,296]+pure),'Exact owned method set')
+require(owned==sorted([0,1,7,14,44,84,86,87,141,155,184,188,288,290,296,301]+pure),'Exact owned method set')
 undefined={n for n,_,k in symbols if k==1 and 'IOMobileFramebufferLegacy' in n}
 require(undefined==set(bindings),'All and only actual original-class imports qualified')
 # Exact original IOSurface getters, independently observed through the real
@@ -148,6 +169,27 @@ for name,address,field,wide in [
     expected=(0xf9400000 if wide else 0xb9400000)|((field//(8 if wide else 4))<<10)
     require(read(address,8)==struct.pack('<2I',expected,0xd65f03c0),'Exact original surface getter '+name)
     bindings['_native_legacy_surface_'+name]=address
+# The original display-refresh notification sender (self, timestamp, continuous host time, frame interval): it sends the six-word
+# vsync message (type 5) to every client entry queued at +5592, the tail queue that selector 72's registration (slot 208) fills at
+# +5512 + type*16. The platform subclass that normally calls it on each panel vblank is not part of this port.
+require(read(0xfffffff005796720,16)==bytes.fromhex('ff0302d1fd7b07a9fdc30191a0831ff8') and
+        read(0xfffffff005796830,4)==bytes.fromhex('08ed4af9') and
+        read(0xfffffff00579685c,16)==bytes.fromhex('e2230091c3008052240080521684ff97') and
+        read(0xfffffff005795fbc,4)==bytes.fromhex('0ab182d2'),
+        'Original vsync sender, its +5592 queue and six-word drop-allowed async send')
+bindings['_native_legacy_vsync_notify']=0xfffffff005796720
+# Slot 301 fills the six refresh words that setDisplayRefreshProperties publishes as IOMFBDisplayRefresh (minimum interval, its mach
+# time, maximum interval, its mach time, step, its mach time; intervals in 32.32 seconds): the generic body fixes the minimum at
+# 0x04444444 (1/60 s), and the render server paces its display timer by it.
+require(int(methods[301]['address'],16)==0xfffffff00579ea5c and read(0xfffffff00579ea68,8)==bytes.fromhex('888888d28888a0f2') and
+        read(0xfffffff00579ec54,4)==bytes.fromhex('08b544f9'),
+        'Original slot-301 refresh words with the 1/60 s minimum, called by setDisplayRefreshProperties')
+# setDisplayRefreshProperties itself (self): fills the six words through slot 301 and publishes them as IOMFBDisplayRefresh. Nothing in
+# the family calls it (the platform subclass does), so without it the render server falls back to its own 1/60 s heartbeat.
+require(read(0xfffffff00579ebb8,16)==bytes.fromhex('ff0302d1fd7b07a9fdc30191a0031ff8') and
+        read(0xfffffff00579ed54,16)==bytes.fromhex('086540f90173ff90218c0c9100013fd6'),
+        'Original setDisplayRefreshProperties publishing IOMFBDisplayRefresh through setProperty')
+bindings['_native_legacy_set_refresh_properties']=0xfffffff00579ebb8
 # Both protected destructors/constructors must follow the exact original chain.
 def branch(pc):
     word=struct.unpack('<I',read(pc,4))[0];require(word&0xfc000000==0x94000000,'Actual protected base call')
@@ -170,7 +212,7 @@ require(read(0xfffffff005777e9c,16)==bytes.fromhex('080040f908e142f900013fd6c000
         'Original isMainDisplay dispatch uses only self and tests boolean bit zero')
 asm=OUT/'original-bindings.S';asm.write_text(''.join(f'.globl {name}\n.set {name}, {va:#x}\n' for name,va in sorted(bindings.items())))
 sdk=run(['xcrun','--sdk','iphoneos','--show-sdk-path'],text=True).strip()
-run(['xcrun','clang','-target','arm64-apple-ios17.0','-isysroot',sdk,'-c',asm,'-o',OUT/'original-bindings.o'])
+run(['xcrun','clang','-target',TRIPLE,'-isysroot',sdk,'-c',asm,'-o',OUT/'original-bindings.o'])
 llvm=Path(run(['brew','--prefix','llvm'],text=True).strip())/'bin';late=OUT/'NativeLegacyDisplay.late.o'
 run([llvm/'llvm-objcopy','--remove-section=__DATA,__mod_init_func','--globalize-symbol=__GLOBAL__sub_I_NativeLegacyDisplay.cpp',obj,late])
 def code(data,info):
@@ -213,7 +255,7 @@ run([str(metal_publish_source) if str(arg)==str(source) else str(metal_publish_o
 accelerator_source=ROOT/'kits/qemu/QemuMetal/QemuMetalAccelerator.cpp'
 accelerator_obj=OUT/'QemuMetalAccelerator.o';accelerator_late=OUT/'QemuMetalAccelerator.late.o'
 run([str(accelerator_source) if str(arg)==str(source) else str(accelerator_obj) if str(arg)==str(OUT/'LegacyDisplayProbe.o') else arg for arg in cmd]
-    +['-I',str(ROOT/'drivers/NativeMetal')],cwd=r['directory'])
+    +['-I',str(ROOT/'drivers/QemuMetalFrontend')],cwd=r['directory'])
 base_abi=json.loads((ROOT/'scripts/data/ioaccelerator-base-abi.json').read_text())
 require(not base_abi['operational_overrides'] and base_abi['instance_bytes']==136 and base_abi['virtual_entries']==168,
         'The audited original IOAcceleratorES: 136 bytes, 168 entries, no operational overrides')
@@ -230,7 +272,7 @@ accelerator_imports={name for name in undefined_symbols(accelerator_obj.read_byt
 require(accelerator_imports<=set(accelerator_bindings),'Only the audited original IOAcceleratorES imports')
 accelerator_asm=OUT/'accelerator-bindings.S'
 accelerator_asm.write_text(''.join(f'.globl {n}\n.set {n}, {a:#x}\n' for n,a in sorted(accelerator_bindings.items()) if n in accelerator_imports))
-run(['xcrun','clang','-target','arm64-apple-ios17.0','-isysroot',sdk,'-c',accelerator_asm,'-o',OUT/'accelerator-bindings.o'])
+run(['xcrun','clang','-target',TRIPLE,'-isysroot',sdk,'-c',accelerator_asm,'-o',OUT/'accelerator-bindings.o'])
 run([llvm/'llvm-objcopy','--remove-section=__DATA,__mod_init_func','--globalize-symbol=__GLOBAL__sub_I_QemuMetalAccelerator.cpp',
      accelerator_obj,accelerator_late])
 require(code(accelerator_obj.read_bytes(),macho(accelerator_obj.read_bytes()))==code(accelerator_late.read_bytes(),macho(accelerator_late.read_bytes())),
@@ -239,13 +281,13 @@ require(code(accelerator_obj.read_bytes(),macho(accelerator_obj.read_bytes()))==
 # frequency and GPU power objects stay out (they drive sheng hardware or need its kit and NativeAdreno).
 archive=OUT/'libNativeLegacyDisplay.late.a';archive.unlink(missing_ok=True)
 kernel=ROOT.parent/'kernel/kernel.macho'
-reference=ROOT/'build/native-prelink/native-owner-ufs-cpu-desktop-qemu-candidate.macho'
+reference=ROOT/'build/xnu-prelink/native-owner-ufs-cpu-desktop-qemu-candidate.macho'
 reference.parent.mkdir(parents=True,exist_ok=True)
 reference.write_bytes(kernel.read_bytes());reference.with_suffix('.json').write_bytes(kernel.with_suffix('.json').read_bytes())
-print(run(['python3',ROOT/'scripts/build-native-hid-input.py'],text=True),end='')
-hid_dir=ROOT/'build/native-hid-input'
+print(run(['python3',ROOT/'scripts/build-sheng-hid-input.py'],text=True),end='')
+hid_dir=ROOT/'build/sheng-hid-input'
 print(run(['python3',ROOT/'scripts/build-arm-driver.py','NativeKeyStoreEvents'],text=True),end='')
-keyevents=ROOT/'build/native-keystore-events'
+keyevents=ROOT/'build/apple-key-store-state'
 keyevents_late=keyevents/'NativeKeyStoreEvents.late.o'
 run([llvm/'llvm-objcopy','--remove-section=__DATA,__mod_init_func',
      '--globalize-symbol=__GLOBAL__sub_I_NativeKeyStoreEvents.cpp',
@@ -255,10 +297,10 @@ require(code((keyevents/'NativeKeyStoreEvents.o').read_bytes(),macho((keyevents/
 run(['xcrun','ar','rcs',archive,late,OUT/'original-bindings.o',OUT/'LegacyDisplayProbe.o',keystore_obj,keyevents_late,
      hid_obj,touch_obj,virtio_input_obj,shared_window_obj,metal_publish_obj,accelerator_late,OUT/'accelerator-bindings.o',
      hid_dir/'NativeHidInput.late.o',hid_dir/'hid-original-bindings.o'])
-sources=[ROOT/'drivers/NativeMobileDisplay/NativeLegacyDisplay.cpp',ROOT/'drivers/NativeMobileDisplay/NativeLegacyRequest.h',source,
-         keystore_source,ROOT/'drivers/NativeKeyStoreEvents/NativeKeyStoreEvents.cpp',hid_source,touch_source,virtio_input_source,
-         shared_window_source,metal_publish_source,accelerator_source,ROOT/'drivers/NativeMetal/OriginalAcceleratorABI.h',
-         ROOT/'drivers/NativeHidInput/NativeHidInput.cpp',ROOT/'scripts/build-native-hid-input.py']
+sources=[ROOT/'drivers/GopFramebuffer/NativeLegacyDisplay.cpp',ROOT/'drivers/GopFramebuffer/NativeLegacyRequest.h',source,
+         keystore_source,ROOT/'drivers/AppleKeyStoreState/NativeKeyStoreEvents.cpp',hid_source,touch_source,virtio_input_source,
+         shared_window_source,metal_publish_source,accelerator_source,ROOT/'drivers/QemuMetalFrontend/OriginalAcceleratorABI.h',
+         ROOT/'drivers/ShengHidInput/NativeHidInput.cpp',ROOT/'scripts/build-sheng-hid-input.py']
 print(run(['python3',ROOT/'scripts/build-arm-driver.py','NativeGOPPresenter'],text=True),end='')
 gop=ROOT/'build/native-gop-presenter';gop_late=gop/'NativeGOPPresenter.late.o'
 run([llvm/'llvm-objcopy','--remove-section=__DATA,__mod_init_func','--globalize-symbol=__GLOBAL__sub_I_NativeGOPPresenter.cpp',
@@ -266,7 +308,7 @@ run([llvm/'llvm-objcopy','--remove-section=__DATA,__mod_init_func','--globalize-
 require(code((gop/'NativeGOPPresenter.o').read_bytes(),macho((gop/'NativeGOPPresenter.o').read_bytes()))==
         code(gop_late.read_bytes(),macho(gop_late.read_bytes())),'Owned presenter instructions unchanged by late init staging')
 run(['xcrun','ar','rcs',archive,gop_late])
-sources.extend([ROOT/'drivers/NativeMobileDisplay/NativeGOPPresenter.cpp',ROOT/'drivers/NativeMobileDisplay/NativeGOPWire.h'])
+sources.extend([ROOT/'drivers/GopFramebuffer/NativeGOPPresenter.cpp',ROOT/'drivers/GopFramebuffer/NativeGOPWire.h'])
 (OUT/'build-report.json').write_text(json.dumps(dict(
     source_sha256={str(p.relative_to(ROOT)):sha(p) for p in sources},generated_abi_sha256=sha(OUT/'OriginalLegacyFramebufferABI.h'),
     original_candidate_sha256=sha(candidate),original_audit_sha256=sha(ROOT/'build/display-analysis/mobile-graphics-legacy-abi.json'),

@@ -116,3 +116,70 @@ STUB void native_buttons_set_sink(void (*sink)(void *, uint32_t), void *context)
   (void)sink;
   (void)context;
 }
+
+// ArmCpu's optional hooks. The three platform hooks are variables of a kernel with the platform sleep patches; ArmCpu only
+// sets them under platform-sleep=1 or armcpu-psci-idle, which this board does not pass. The others are board state that
+// its PSCI idle path reads: no external display, panel on, not asleep, no GPU work.
+STUB void *arm64_platform_sleep_hook;
+STUB void *arm64_platform_idle_enter_hook;
+STUB void *arm64_platform_idle_resume_hook;
+STUB volatile uint32_t native_external_display_active;
+STUB volatile uint32_t native_legacy_panel_off;
+STUB volatile uint32_t sheng_system_sleeping;
+
+_Bool sheng_sched_has_active_gpu_render(void);
+STUB _Bool sheng_sched_has_active_gpu_render(void)
+{
+  return 0;
+}
+
+// Hooks of display, GPU and storage hardware this board does not have. GopFramebuffer, AppleKeyStoreState and RamBlock declare
+// them weak and test their address, but a static kernel link needs a definition, so each answers as hardware that is not
+// there. native_ufs_dpu_state has no "mapped" bit (31), which keeps the display off its direct scan-out path and with it
+// off every fence and scan-out hook; sheng_dpu_vblank_register refuses, so a timer paces the refresh; the rest report nothing
+// or are notifications nobody takes.
+STUB volatile uint32_t native_ufs_dpu_state;
+
+#define ABSENT(name, answer) \
+  long name(void);           \
+  STUB long name(void)       \
+  {                          \
+    return answer;           \
+  }
+
+ABSENT(native_ufs_dpu_map, 0)
+ABSENT(native_ufs_store_readv, 0)
+ABSENT(native_ufs_store_write_cached, 0)
+ABSENT(ml_static_mfree_prepare, 0)
+ABSENT(native_dpu_query_ubwc_surface, 0)
+ABSENT(native_dpu_retain_ubwc_companion, 0)
+ABSENT(native_dpu_set_scanout_slot, 0)
+ABSENT(native_dpu_ubwc_companion_matches, 0)
+ABSENT(native_dpu_ubwc_ready, 0)
+ABSENT(native_adreno_arm_display_watch, 0)
+ABSENT(native_adreno_both_rings_fences, 0)
+ABSENT(native_adreno_disarm_display_watch, 0)
+ABSENT(native_adreno_fences, 0)
+ABSENT(native_adreno_fences_detail, 0)
+ABSENT(native_adreno_register_display_wake, 0)
+ABSENT(native_adreno_ring_done_lockfree, 0)
+ABSENT(native_adreno_scanout_released, 0)
+ABSENT(native_adreno_surface_fence, 0)
+ABSENT(native_gpu_trace_enabled, 0)
+ABSENT(native_gpu_trace_record, 0)
+ABSENT(native_legacy_surface_copy_value, 0)
+ABSENT(native_legacy_surface_plane_element, 0)
+ABSENT(native_legacy_surface_plane_height, 0)
+ABSENT(native_legacy_surface_plane_offset, 0)
+ABSENT(native_legacy_surface_plane_size, 0)
+ABSENT(native_legacy_surface_plane_stride, 0)
+ABSENT(native_legacy_surface_plane_width, 0)
+ABSENT(qcom_dsi_backlight_set_level, 0)
+ABSENT(qcom_dsi_backlight_set_nits, 0)
+ABSENT(sheng_backlight_set_level, 0)
+ABSENT(sheng_display_standby_notify, 0)
+ABSENT(sheng_display_standby_wait_awake, 0)
+ABSENT(sheng_dpu_vblank_arm, 0)
+ABSENT(sheng_dpu_vblank_last_abs, 0)
+ABSENT(sheng_dpu_vblank_register, -1)
+ABSENT(sheng_gpu_note_display_wait, 0)
