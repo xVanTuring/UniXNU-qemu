@@ -111,6 +111,8 @@ trust_cache_sha256 = [
 # display and the render server ignores every update.
 # no-lc=1: WebKit's processes and the application cryptex's daemons are refused by launch constraints otherwise, as their
 # binaries do not come from a personalized cryptex (zzyc-owner-skip-launch-constraints.patch).
+# applications-union=1: the deletable system apps (Notes, Clock, ...) and this board's own (/private/var/ngpu/applications) show in
+# /Applications (zzyd-native-applications-union.patch).
 # offline-hid-input=1, offline-hid-home=1 and touch-hid=1 start ShengHidInput, as on sheng: a HID device with a
 # keyboard, the Home button and a touch screen, whose fingers package/TouchState.cpp publishes.
 kernel_args = [
@@ -140,6 +142,7 @@ kernel_args = [
   "offline-hid-home=1",
   "touch-hid=1",
   "no-lc=1",
+  "applications-union=1",
 ]
 
 [payload.adt]
