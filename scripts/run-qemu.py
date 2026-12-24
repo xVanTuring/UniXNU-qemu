@@ -6,6 +6,7 @@ UniXNU (as BOOTAA64.EFI), the files of the payload volume and DarwinBoot (script
 keeps the serial log and takes a screenshot over QMP at a fixed interval. Output goes to out/qemu/run/<time>/.
 """
 import argparse
+import atexit
 import datetime
 import importlib.util
 import json
@@ -15,6 +16,7 @@ import plistlib
 import re
 import shlex
 import shutil
+import signal
 import socket
 import struct
 import subprocess
@@ -261,7 +263,28 @@ if args.net != 'none':
         network += ',guestfwd=tcp:10.0.2.101:7000-chardev:agent'
     command += ['-netdev', network, '-device', 'virtio-net-device,netdev=net0']
 (out / 'command.txt').write_text(' '.join(str(part) for part in command) + '\n')
-hosts = []
+hosts, process = [], None
+
+
+def clean():
+    # However this script ends: no QEMU, no host and no window file is left behind.
+    if process and process.poll() is None:
+        process.terminate()
+        try:
+            process.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            process.kill()
+    for host in hosts:
+        host.terminate()
+    for host in hosts:
+        host.wait(timeout=30)
+    shared_ram.unlink(missing_ok=True)
+    shutil.rmtree(work, ignore_errors=True)
+
+
+atexit.register(clean)
+for number in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):   # a closed terminal, Ctrl-C
+    signal.signal(number, lambda *_: sys.exit(1))
 if args.metal:
     # The window file exists before QEMU starts, so the hosts map the same file QEMU then backs the window with: one host for each slot
     # (package/QemuMetal/QemuMetalWire.h), each the device of one guest process.
@@ -317,10 +340,14 @@ def qmp(name, **arguments):
 
 
 start, shots = time.time(), []
-while time.time() - start < args.seconds and process.poll() is None:
-    time.sleep(args.every)
-    if process.poll() is not None:
+stop, shot = start + args.seconds, start
+while process.poll() is None and time.time() < stop:
+    shot = min(shot + args.every, stop)
+    try:
+        process.wait(timeout=max(0, shot - time.time()))
         break
+    except subprocess.TimeoutExpired:
+        pass
     ppm = work / 'screen.ppm'
     try:
         if 'error' not in qmp('screendump', filename=str(ppm)):
@@ -354,12 +381,7 @@ if process.poll() is None:
     except OSError:
         process.kill()
 process.wait(timeout=30)
-shutil.rmtree(work, ignore_errors=True)
-for host in hosts:
-    host.terminate()
-for host in hosts:
-    host.wait(timeout=30)
-shared_ram.unlink(missing_ok=True)
+clean()
 log = (out / 'serial.log').read_bytes().decode('utf-8', 'replace')
 for line in [line for line in log.splitlines() if line.startswith(('UNIXNU:', 'DARWINBOOT:'))][-4:]:
     print(line)
