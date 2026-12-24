@@ -21,6 +21,18 @@ bool native_fw_cfg_read(const char *name, char *text, size_t capacity);
 void native_qemu_metal_publish(void);
 }
 
+// Lets one process open its connection whatever its sandbox says (QemuMetalAccelerator.cpp QemuMetalGrant).
+static void publishGrant(const char *name) {
+    IOService *grant = native_qemu_metal_grant_allocate();
+    if (!grant || !grant->init()) {OSSafeReleaseNULL(grant); return;}
+    grant->setProperty("NativeSandboxGrantProcess", name);
+    if (grant->attach(IOService::getPlatform())) {
+        grant->registerService();
+        native_qemu_metal_grants = native_qemu_metal_grants + 1;
+    }
+    grant->release();
+}
+
 // Stages: 1 IOGPUFamily load asked, 2 its IOAcceleratorES found, 3 own classes registered, 4 published.
 void native_qemu_metal_publish(void)
 {
@@ -52,20 +64,14 @@ void native_qemu_metal_publish(void)
     accelerator->registerService();
     accelerator->release();
     native_qemu_metal_stage = 4;
+    publishGrant("continuitycaptured");   // the camera service (package/Camera)
     // A grant for each other process that gets a device (run-qemu.py --metal-clients: names separated by commas).
-    char clients[256];
+    char clients[512];
     if (!native_fw_cfg_read("opt/org.unixnu/metal-clients", clients, sizeof clients)) return;
     for (char *name = clients, *next; *name; name = next) {
         for (next = name; *next && *next != ','; next++) {}
         if (*next) *next++ = 0;
         if (!*name) continue;
-        IOService *grant = native_qemu_metal_grant_allocate();
-        if (!grant || !grant->init()) {OSSafeReleaseNULL(grant); continue;}
-        grant->setProperty("NativeSandboxGrantProcess", name);
-        if (grant->attach(IOService::getPlatform())) {
-            grant->registerService();
-            native_qemu_metal_grants = native_qemu_metal_grants + 1;
-        }
-        grant->release();
+        publishGrant(name);
     }
 }

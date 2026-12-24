@@ -48,6 +48,14 @@ def host():
     run(['xcrun', 'clang', '-O1', '-g', '-c', ROOT / 'kits/AirNir/Library.c', '-o', OUT / 'Library.o'])
     run(['xcrun', 'clang++', *FLAGS, '-fobjc-arc', '-I', KIT, '-I', ROOT / 'kits/AirNir', KIT / 'QemuMetalHost.mm', OUT / 'Library.o',
          '-framework', 'Foundation', '-framework', 'Metal', '-framework', 'IOSurface', '-o', OUT / 'qemu-metal-host'])
+    # The cameras' pictures (package/Camera); macOS shows the reason when it asks for permission to use the Mac's camera.
+    information = OUT / 'camera-host-Info.plist'
+    information.write_bytes(plistlib.dumps(dict(CFBundleIdentifier='tech.xvanturing.camera-host', CFBundleName='UniXNU QEMU Camera',
+                                                NSCameraUsageDescription='The guest in QEMU sees the pictures of this camera.')))
+    run(['xcrun', 'clang', '-fobjc-arc', '-O2', '-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter', ROOT / 'kits/qemu/Camera/CameraHost.m',
+         '-framework', 'AVFoundation', '-framework', 'CoreImage', '-framework', 'CoreMedia', '-framework', 'CoreVideo', '-framework', 'VideoToolbox',
+         '-framework', 'QuartzCore', '-framework', 'CoreGraphics', '-framework', 'Foundation', f'-Wl,-sectcreate,__TEXT,__info_plist,{information}',
+         '-o', OUT / 'qemu-camera-host'])
     return OUT / 'qemu-metal-host'
 
 
@@ -206,20 +214,55 @@ def agent():
     return re.search(r'^CDHash=([a-f0-9]{40})$', detail, re.M)[1]
 
 
+LIBEXEC = OUT / 'libexec'
+
+
+def camera():
+    # The camera service (package/Camera), shown over /usr/libexec in the place of continuitycaptured. CoreMediaIO takes the extension's
+    # identity from its Info.plist, which a program without a bundle carries in a section.
+    shutil.rmtree(LIBEXEC, ignore_errors=True)
+    LIBEXEC.mkdir(parents=True)
+    sdk = subprocess.check_output(['xcrun', '--sdk', 'iphoneos', '--show-sdk-path'], text=True).strip()
+    information, entitlements, executable = OUT / 'camera-Info.plist', OUT / 'camera-entitlements.plist', LIBEXEC / 'continuitycaptured'
+    information.write_bytes(plistlib.dumps(dict(
+        CFBundleIdentifier='tech.xvanturing.camera', CFBundleExecutable='continuitycaptured', CFBundleName='Camera', CFBundleVersion='1',
+        CFBundleShortVersionString='1.0', CFBundlePackageType='SYSX', CFBundleInfoDictionaryVersion='6.0',
+        CMIOExtension={'CMIOExtensionMachServiceName': 'tech.xvanturing.camera'})))
+    # The iPhone SDK links the framework but has none of its headers; the interface is that of the Mac's, whose headers
+    # say that iOS has it not.
+    include = OUT / 'camera-include/CoreMediaIO'
+    shutil.rmtree(include, ignore_errors=True)
+    include.mkdir(parents=True)
+    mac = Path(subprocess.check_output(['xcrun', '--sdk', 'macosx', '--show-sdk-path'], text=True).strip())
+    for header in (mac / 'System/Library/Frameworks/CoreMediaIO.framework/Headers').glob('CMIOExtension*.h'):
+        (include / header.name).write_text(re.sub(r'\bAPI_(UN)?AVAILABLE(_BEGIN|_END)?\b(\((?:[^()]|\([^()]*\))*\))?', '', header.read_text()))
+    run(['xcrun', 'clang', '-target', 'arm64-apple-ios17.0', '-isysroot', sdk, '-I', include.parent, '-fobjc-arc', '-O2', '-Wall', '-Wextra', '-Werror',
+         '-Wno-unused-parameter', ROOT / 'kits/qemu/Camera/Camera.m', '-framework', 'CoreMediaIO', '-framework', 'CoreMedia',
+         '-framework', 'CoreVideo', '-framework', 'CoreFoundation', '-framework', 'IOKit', '-framework', 'Accelerate', '-framework', 'Foundation',
+         f'-Wl,-sectcreate,__TEXT,__info_plist,{information}', '-o', executable])
+    entitlements.write_bytes(plistlib.dumps({'platform-application': True, 'com.apple.private.security.no-container': True,
+                                             'com.apple.private.security.no-sandbox': True}))
+    run(['codesign', '--force', '--sign', '-', '--pagesize', '4096', '--identifier', 'tech.xvanturing.camera', '--entitlements', entitlements, executable])
+    detail = subprocess.run(['codesign', '--display', '--verbose=4', executable], capture_output=True, text=True, check=True).stderr
+    return re.search(r'^CDHash=([a-f0-9]{40})$', detail, re.M)[1]
+
+
 APPLICATIONS = OUT / 'applications'
 
 
 def applications():
-    # This board's own applications (package/PencilTest), for /Applications in the guest: Info.plist, the strings of each language, the
+    # This board's own applications (package/PencilTest, package/CameraTest), for /Applications in the guest: Info.plist, the strings of each language, the
     # executable and an ad-hoc signature, which the owner trust cache then makes good.
     shutil.rmtree(APPLICATIONS, ignore_errors=True)
     sdk = subprocess.check_output(['xcrun', '--sdk', 'iphoneos', '--show-sdk-path'], text=True).strip()
     hashes = []
-    for name, identifier in [('PencilTest', 'tech.xvanturing.penciltest')]:
+    for name, identifier, frameworks in [('PencilTest', 'tech.xvanturing.penciltest', []),
+                                         ('CameraTest', 'tech.xvanturing.cameratest', ['AVFoundation', 'CoreMedia', 'CoreVideo', 'QuartzCore'])]:
         source, bundle_path = ROOT / 'kits/qemu' / name, APPLICATIONS / f'{name}.app'
         bundle_path.mkdir(parents=True)
         run(['xcrun', 'clang', '-target', 'arm64-apple-ios17.0', '-isysroot', sdk, '-fobjc-arc', '-O1', '-Wall', '-Wextra', '-Werror',
              '-Wno-unused-parameter', source / f'{name}.m', '-framework', 'UIKit', '-framework', 'CoreGraphics', '-framework', 'Foundation',
+             *(x for framework in frameworks for x in ('-framework', framework)),
              '-o', bundle_path / name])
         for language in source.glob('*.lproj'):
             shutil.copytree(language, bundle_path / language.name)
@@ -233,6 +276,8 @@ def applications():
             fmt=plistlib.FMT_BINARY))
         entitlements = OUT / f'{name}-entitlements.plist'
         entitlements.write_bytes(plistlib.dumps({'application-identifier': identifier, 'platform-application': True,
+                                                 # What an application's own sandbox would allow it.
+                                                 'com.apple.security.iokit-user-client-class': ['IOSurfaceRootUserClient', 'AGXDeviceUserClient'],
                                                  'com.apple.private.security.no-container': True, 'com.apple.private.security.no-sandbox': True}))
         run(['codesign', '--force', '--sign', '-', '--pagesize', '4096', '--entitlements', entitlements, bundle_path])
         detail = subprocess.run(['codesign', '--display', '--verbose=4', bundle_path], capture_output=True, text=True, check=True).stderr
@@ -291,7 +336,7 @@ def seed():
             shutil.copytree(BUNDLE, target, symlinks=False)
             for path in [target, *target.rglob('*')]:
                 os.chmod(path, 0o755 if path.is_dir() or path.name == 'QemuMetal' else 0o644)
-            for source, place in [*extra, (APPLICATIONS, 'applications')]:
+            for source, place in [*extra, (APPLICATIONS, 'applications'), (LIBEXEC, 'libexec')]:
                 target = mount / 'ngpu' / place
                 shutil.rmtree(target, ignore_errors=True)
                 target.parent.mkdir(parents=True, exist_ok=True)
@@ -343,7 +388,7 @@ def seed():
 
 def guest():
     OUT.mkdir(parents=True, exist_ok=True)
-    trust(bundle(), agent(), *applications())
+    trust(bundle(), agent(), camera(), *applications())
     seed()
 
 

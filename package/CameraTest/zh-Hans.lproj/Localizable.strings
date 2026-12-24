@@ -1,0 +1,6 @@
+"Next camera" = "下一个摄像头";
+"Take photo" = "拍照";
+"Waiting for permission to use the camera" = "正在等待使用摄像头的许可";
+"No permission to use the camera" = "没有使用摄像头的许可";
+"The system offers no camera" = "系统没有提供摄像头";
+"%@: %zu × %zu, %.1f pictures a second, %llu in all" = "%@：%zu × %zu，每秒 %.1f 帧，共 %llu 帧";

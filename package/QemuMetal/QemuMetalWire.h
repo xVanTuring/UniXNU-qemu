@@ -14,12 +14,15 @@
 #define QM_MAGIC 0x4c544d51u                 // "QMTL"
 #define QM_VERSION 1u
 
-// The window is cut into slots, one per process with a device: slot 0, the render server's, is a quarter of it, and eight more share the rest
-// (384 MiB each in a 4 GiB window: PencilKit draws into several full-screen textures at 2736x2048). The kernel maps a process its own slot only (QemuMetalAccelerator.cpp); the host serves each.
+// The window is cut into slots, one per process with a device: slot 0, the render server's, is a quarter of it, and twelve more share the rest
+// (316 MiB each in a 5 GiB window: PencilKit draws into several full-screen textures at 2736x2048). The kernel maps a process its own slot only (QemuMetalAccelerator.cpp); the host serves each.
 // Every offset below is within a slot.
-#define QM_SLOTS 9u
+#define QM_SLOTS 13u
+// The window's last part is no slot but the cameras' pictures.
+#include "../Camera/CameraFeed.h"
 #define QM_SLOT_ALIGNMENT 0x4000ull
 static inline void qm_slot(uint64_t window, unsigned slot, uint64_t *offset, uint64_t *bytes) {
+    window = qm_camera(window);
     const uint64_t first = window / 4 / QM_SLOT_ALIGNMENT * QM_SLOT_ALIGNMENT;
     const uint64_t each = (window - first) / (QM_SLOTS - 1) / QM_SLOT_ALIGNMENT * QM_SLOT_ALIGNMENT;
     *offset = slot ? first + (slot - 1) * each : 0;

@@ -1,0 +1,6 @@
+"Next camera" = "Next camera";
+"Take photo" = "Take photo";
+"Waiting for permission to use the camera" = "Waiting for permission to use the camera";
+"No permission to use the camera" = "No permission to use the camera";
+"The system offers no camera" = "The system offers no camera";
+"%@: %zu × %zu, %.1f pictures a second, %llu in all" = "%@: %zu × %zu, %.1f pictures a second, %llu in all";

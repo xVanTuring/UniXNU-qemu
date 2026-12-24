@@ -25,7 +25,10 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <xpc/xpc.h>
 
+// The library has it; the iPhone SDK's header says that applications may not use it.
+xpc_connection_t machService(const char *name, dispatch_queue_t queue, uint64_t flags) __asm__("_xpc_connection_create_mach_service");
 extern char **environ;
 static int gSocket = -1;
 static NSString *gMatch;
@@ -235,6 +238,11 @@ int main(int argc, char **argv) {
     // The daemon starts again whenever it is asked for; one copy serves.
     const int lock = open("/private/var/mobile/Library/Caches/org.unixnu.guestagent.lock", O_CREAT | O_RDWR, 0600);
     if (lock >= 0 && flock(lock, LOCK_EX | LOCK_NB)) return 0;
+    // The camera service (package/Camera) subscribes to its events when it first runs; launchd starts it for a message to its job.
+    xpc_connection_t camera = machService("com.apple.continuitycaptured", NULL, 0);
+    xpc_connection_set_event_handler(camera, ^(xpc_object_t event) {});
+    xpc_connection_resume(camera);
+    xpc_connection_send_message(camera, xpc_dictionary_create(NULL, NULL, 0));
     for (;; sleep(2)) @autoreleasepool {
         struct sockaddr_in to = {.sin_len = sizeof to, .sin_family = AF_INET, .sin_port = htons(7000)};
         inet_pton(AF_INET, "10.0.2.101", &to.sin_addr);

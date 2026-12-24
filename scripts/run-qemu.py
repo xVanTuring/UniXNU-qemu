@@ -53,16 +53,17 @@ parser.add_argument('--shared-window-cache', choices=('wb', 'device'), default='
                     help='how package/SharedWindow.cpp maps the window in the guest: write-back cacheable, as this '
                          'Mac maps the file, or device memory')
 parser.add_argument('--metal', action='store_true',
-                    help='give the guest a Metal device whose work runs on this Mac\'s GPU (package/QemuMetal): a 4 GiB '
+                    help='give the guest a Metal device whose work runs on this Mac\'s GPU (package/QemuMetal): a 5 GiB '
                          'window unless --shared-window says otherwise, and qemu-metal-host serving it (build-qemu-metal.py '
                          'host), with its log in RUN_DIR/metal-host.log. The payload carries the plugin (build-qemu-metal.py guest)')
-parser.add_argument('--metal-clients', default='iconservicesagent,CollectionsPoster,PosterBoard,WidgetRenderer_Default,com.apple.WebKit.GPU,MobileNotes,Camera,MobileSlideShow',
+parser.add_argument('--metal-clients', default='iconservicesagent,CollectionsPoster,PosterBoard,WidgetRenderer_Default,com.apple.WebKit.GPU,MobileNotes,'
+                                                   'MobileSlideShow,mediaserverd,Camera,Photo Booth,CameraTest',
                     help='with --metal, the processes besides the render server that get a device, separated by commas (at most '
-                         'eight at a time): the kernel grants each its connection, which its sandbox would refuse. Core Image '
+                         'twelve at a time): the kernel grants each its connection, which its sandbox would refuse. Core Image '
                          'without Metal crashes the icon service, and Settings waits on it')
 parser.add_argument('--metal-verbose', action='store_true',
                     help='with --metal, log every request and command of the processes besides the render server (qemu-metal-host '
-                         '--verbose for slots 1-8)')
+                         '--verbose for slots 1-12)')
 parser.add_argument('--net', choices=('none', 'local', 'user'), default='none',
                     help='a VirtIO network card (package/VirtioNet.cpp, en0) on QEMU\'s user network. local: closed, only the test '
                          'page of scripts/guest-page.py answers, at http://10.0.2.100/, and its requests go to RUN_DIR/page.log. '
@@ -73,6 +74,10 @@ parser.add_argument('--agent', action='store_true',
 parser.add_argument('--no-keyboard', action='store_true',
                     help='no hardware keyboard in the guest, so that iPadOS shows its own on the screen. Otherwise the keys typed into '
                          'the window (or scripts/qemu-input.py key) are a USB keyboard\'s (package/HidDevices.cpp)')
+parser.add_argument('--camera', metavar='BACK[,FRONT]',
+                    help='with --metal, what the guest\'s cameras see (package/Camera): a picture, a film, which repeats, or "mac" for '
+                         'this Mac\'s camera, which macOS asks permission for and which only runs while the guest uses it. A camera '
+                         'without a source shows a test picture; scripts/qemu-camera.py changes the source of a running guest')
 parser.add_argument('--accel', choices=('tcg', 'hvf'), default='tcg',
                     help='tcg emulates a Cortex-A710; hvf runs the guest on this Mac\'s CPU (Hypervisor.framework). The '
                          'payload must be built for the same accelerator: UNIXNU_QEMU_ACCEL=hvf for hvf')
@@ -87,7 +92,7 @@ if args.scale is None:
 if args.native_user and args.os_root:
     parser.error('--native-user boots from md0; leave out --os-root')
 if args.metal and not args.shared_window:
-    args.shared_window = 4096
+    args.shared_window = 5120
 metal_host = ROOT / 'build/qemu-metal/qemu-metal-host'
 if args.metal and not metal_host.is_file():
     raise SystemExit(f'{metal_host} missing (scripts/build-qemu-metal.py host)')
@@ -264,7 +269,11 @@ if args.metal:
         handle.truncate(args.shared_window << 20)
     hosts = [subprocess.Popen([str(metal_host), '--window', str(shared_ram), '--slot', str(slot), '--log', str(out / 'metal-host.log')]
                               + (['--verbose'] if args.metal_verbose and slot else []))
-             for slot in range(9)]
+             for slot in range(13)]
+    if args.camera:
+        sources = [part for pair in zip(('--back', '--front'), args.camera.split(',')) for part in pair if pair[1]]
+        hosts.append(subprocess.Popen([str(metal_host.with_name('qemu-camera-host')), '--window', str(shared_ram), *sources],
+                                      stderr=open(out / 'camera-host.log', 'w')))
 process = subprocess.Popen([str(part) for part in command], stdout=open(out / 'qemu.log', 'w'), stderr=subprocess.STDOUT)
 
 
