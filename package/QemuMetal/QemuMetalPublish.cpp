@@ -17,6 +17,7 @@ void native_qemu_metal_static_init(void) __asm__("__GLOBAL__sub_I_QemuMetalAccel
 IOService *native_qemu_metal_accelerator_allocate(void);
 unsigned native_qemu_metal_accelerator_instance_size(void);
 IOService *native_qemu_metal_grant_allocate(void);
+IOService *native_qemu_camera_allocate(void);
 bool native_fw_cfg_read(const char *name, char *text, size_t capacity);
 void native_qemu_metal_publish(void);
 }
@@ -64,7 +65,14 @@ void native_qemu_metal_publish(void)
     accelerator->registerService();
     accelerator->release();
     native_qemu_metal_stage = 4;
-    publishGrant("continuitycaptured");   // the camera service (package/Camera)
+    // The camera service (package/Camera) and the driver mediaserverd looks for (QemuMetalAccelerator.cpp).
+    publishGrant("continuitycaptured");
+    IOService *camera = native_qemu_camera_allocate();
+    if (camera && camera->init()) {
+        camera->setProperty("FirmwareLoaded", true);
+        if (camera->attach(IOService::getPlatform())) camera->registerService();
+    }
+    OSSafeReleaseNULL(camera);
     // A grant for each other process that gets a device (run-qemu.py --metal-clients: names separated by commas).
     char clients[512];
     if (!native_fw_cfg_read("opt/org.unixnu/metal-clients", clients, sizeof clients)) return;

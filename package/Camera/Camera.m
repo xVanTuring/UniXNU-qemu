@@ -66,7 +66,9 @@ static uint64_t nanoseconds(void) {
     dispatch_source_t _timer;
     unsigned _clients;
     CVPixelBufferPoolRef _pool;
-    size_t _poolWidth;
+    CVPixelBufferRef _scene;
+    size_t _poolWidth, _poolHeight;
+    OSType _poolFormat;
     uint64_t _seen, _sent;
 }
 - (instancetype)initWithFeed:(unsigned)feed {
@@ -74,17 +76,19 @@ static uint64_t nanoseconds(void) {
     _feed = feed;
     _duration = CMTimeMake(1, 30);
     _queue = dispatch_queue_create("tech.xvanturing.camera.frames", dispatch_queue_attr_make_with_qos_class(NULL, QOS_CLASS_USER_INTERACTIVE, 0));
-    const CMVideoDimensions sizes[] = {{640, 480}, {1280, 720}, {1920, 1080}};
+    // build-qemu-metal.py CAMERA_FORMATS, in this order: each size in video range, then in full range
+    const CMVideoDimensions sizes[] = {{640, 480}, {1280, 720}, {1440, 1080}, {1920, 1080}};
     NSMutableArray *formats = [NSMutableArray array];
-    for (unsigned i = 0; i < sizeof sizes / sizeof *sizes; i++) {
+    for (unsigned i = 0; i < 2 * sizeof sizes / sizeof *sizes; i++) {
         CMFormatDescriptionRef description = NULL;
-        CMVideoFormatDescriptionCreate(NULL, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange, sizes[i].width, sizes[i].height, NULL, &description);
+        CMVideoFormatDescriptionCreate(NULL, i % 2 ? kCVPixelFormatType_420YpCbCr8BiPlanarFullRange : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+                                       sizes[i / 2].width, sizes[i / 2].height, NULL, &description);
         [formats addObject:[CMIOExtensionStreamFormat streamFormatWithFormatDescription:description maxFrameDuration:CMTimeMake(1, 1)
                                                                        minFrameDuration:CMTimeMake(1, 30) validFrameDurations:nil]];
         CFRelease(description);
     }
     _formats = formats;
-    _active = 1;
+    _active = 6;
     return self;
 }
 - (NSArray<CMIOExtensionStreamFormat *> *)formats {return _formats;}
@@ -144,18 +148,33 @@ static uint64_t nanoseconds(void) {
     CameraFeed *feed = self.window;
     if (feed) feed->wanted = wanted;
 }
-- (CVPixelBufferRef)newBufferWidth:(size_t)width height:(size_t)height CF_RETURNS_RETAINED {
-    if (!_pool || _poolWidth != width) {
+- (CVPixelBufferRef)newBufferWidth:(size_t)width height:(size_t)height format:(OSType)format CF_RETURNS_RETAINED {
+    if (!_pool || _poolWidth != width || _poolHeight != height || _poolFormat != format) {
         CVPixelBufferPoolRelease(_pool);
         _pool = NULL;
-        NSDictionary *attributes = @{(id)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_420YpCbCr8BiPlanarFullRange), (id)kCVPixelBufferWidthKey: @(width),
+        NSDictionary *attributes = @{(id)kCVPixelBufferPixelFormatTypeKey: @(format), (id)kCVPixelBufferWidthKey: @(width),
                                      (id)kCVPixelBufferHeightKey: @(height), (id)kCVPixelBufferIOSurfacePropertiesKey: @{}, (id)kCVPixelBufferMetalCompatibilityKey: @YES};
         CVPixelBufferPoolCreate(NULL, NULL, (__bridge CFDictionaryRef)attributes, &_pool);
         _poolWidth = width;
+        _poolHeight = height;
+        _poolFormat = format;
     }
     CVPixelBufferRef buffer = NULL;
     if (_pool) CVPixelBufferPoolCreatePixelBuffer(NULL, _pool, &buffer);
     return buffer;
+}
+// Camera sensors lie across the iPad: held upright, it turns their pictures a quarter clockwise. The upright scene is made in a buffer that
+// stands, as high as the sensor's picture is wide, and then turned back into the sensor's.
+- (void)turn:(CVPixelBufferRef)scene into:(CVPixelBufferRef)buffer {
+    vImage_Buffer from[2], to[2];
+    for (size_t plane = 0; plane < 2; plane++) {
+        from[plane] = (vImage_Buffer){CVPixelBufferGetBaseAddressOfPlane(scene, plane), CVPixelBufferGetHeightOfPlane(scene, plane),
+                                      CVPixelBufferGetWidthOfPlane(scene, plane), CVPixelBufferGetBytesPerRowOfPlane(scene, plane)};
+        to[plane] = (vImage_Buffer){CVPixelBufferGetBaseAddressOfPlane(buffer, plane), CVPixelBufferGetHeightOfPlane(buffer, plane),
+                                    CVPixelBufferGetWidthOfPlane(buffer, plane), CVPixelBufferGetBytesPerRowOfPlane(buffer, plane)};
+    }
+    vImageRotate90_Planar8(&from[0], &to[0], kRotate90DegreesCounterClockwise, 0, kvImageNoFlags);
+    vImageRotate90_Planar16U(&from[1], &to[1], kRotate90DegreesCounterClockwise, 0, kvImageNoFlags); // a pair of bytes
 }
 // The newest picture of the Mac into the buffer, cropped to its shape and scaled, or NO without a source.
 - (BOOL)copyFeedInto:(CVPixelBufferRef)buffer {
@@ -218,12 +237,39 @@ static uint64_t nanoseconds(void) {
         }
     }
 }
+// Full range, in which every picture is made, to video range, in place.
+- (void)videoRange:(CVPixelBufferRef)buffer {
+    static Pixel_8 tables[2][256];
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        for (int i = 0; i < 256; i++) {
+            tables[0][i] = (Pixel_8)(16 + (i * 219 + 127) / 255);
+            tables[1][i] = (Pixel_8)(128 + ((i - 128) * 224) / 255);
+        }
+    });
+    for (size_t plane = 0; plane < 2; plane++) {
+        const vImage_Buffer bytes = {CVPixelBufferGetBaseAddressOfPlane(buffer, plane), CVPixelBufferGetHeightOfPlane(buffer, plane),
+                                     CVPixelBufferGetWidthOfPlane(buffer, plane) << plane, CVPixelBufferGetBytesPerRowOfPlane(buffer, plane)};
+        vImageTableLookUp_Planar8(&bytes, &bytes, tables[plane], kvImageNoFlags);
+    }
+}
 - (void)picture {
-    const CMVideoDimensions size = CMVideoFormatDescriptionGetDimensions(_formats[_active].formatDescription);
-    CVPixelBufferRef buffer = [self newBufferWidth:(size_t)size.width height:(size_t)size.height];
+    CMFormatDescriptionRef active = _formats[_active].formatDescription;
+    const CMVideoDimensions size = CMVideoFormatDescriptionGetDimensions(active);
+    const OSType format = CMFormatDescriptionGetMediaSubType(active);
+    CVPixelBufferRef buffer = [self newBufferWidth:(size_t)size.width height:(size_t)size.height format:format];
     if (!buffer) return;
+    if (!_scene || CVPixelBufferGetWidth(_scene) != (size_t)size.height || CVPixelBufferGetHeight(_scene) != (size_t)size.width) {
+        CVPixelBufferRelease(_scene);
+        _scene = NULL;
+        CVPixelBufferCreate(NULL, (size_t)size.height, (size_t)size.width, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange, NULL, &_scene);
+        if (_scene) CVPixelBufferLockBaseAddress(_scene, 0); // this program's own memory, for good
+    }
+    if (!_scene) {CVPixelBufferRelease(buffer); return;}
     CVPixelBufferLockBaseAddress(buffer, 0);
-    if (![self copyFeedInto:buffer]) [self testPictureInto:buffer];
+    if (![self copyFeedInto:_scene]) [self testPictureInto:_scene];
+    [self turn:_scene into:buffer];
+    if (format == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange) [self videoRange:buffer];
     CVPixelBufferUnlockBaseAddress(buffer, 0);
     CVBufferSetAttachment(buffer, kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_709_2, kCVAttachmentMode_ShouldPropagate);
     CVBufferSetAttachment(buffer, kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_ITU_R_709_2, kCVAttachmentMode_ShouldPropagate);

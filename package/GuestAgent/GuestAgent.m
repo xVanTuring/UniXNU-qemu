@@ -4,13 +4,18 @@
 //   {"op":"log","match":"text","debug":false}   the unified log from now on, the lines whose process, subsystem or text contains it ("" = all)
 //   {"op":"ls","path":...} {"op":"get","path":...} {"op":"put","path":...,"data":base64,"mode":420} {"op":"remove","path":...}
 //   {"op":"database","path":...}                                                LaunchServices' database as text, into a file
-//   {"op":"extensions","point":...} {"op":"signal","pid":...,"signal":...}      an extension point's extensions; kill(2) as mobile
+//   {"op":"extensions","point":...} {"op":"signal","pid":...,"signal":...,"after":0}   an extension point's extensions; kill(2) as mobile
+//   {"op":"encoders"}                                                         video encoders, and a trial of each codec
+//   {"op":"gestalt","keys":[...]}                                             MobileGestalt's answers, and AVFoundation's to AVGQ...
+//   {"op":"preference","domain":...,"key":...,"value":base64 plist} {"op":"services","class":...}   cfprefsd; the I/O registry
 //   {"op":"volume","path":...}                                                  the volume of a path
 //   {"op":"apps"} {"op":"open","bundle":...} {"op":"record","bundle":...}      LaunchServices: list, launch, look up
 // launchd starts only the jobs of its signed cache, so the helper starts in the place of one of them, a daemon of the application cryptex
 // (which is on the Data volume here): it leaves a copy of itself running and becomes that daemon, webbookmarksd.original next to it. The
 // copy runs as mobile, trusted by its CDHash (scripts/build-qemu-metal.py), and does nothing without that connection.
 #import <Foundation/Foundation.h>
+#import <IOKit/IOKitLib.h>
+#import <VideoToolbox/VideoToolbox.h>
 #import <objc/message.h>
 #include <arpa/inet.h>
 #include <dlfcn.h>
@@ -182,8 +187,105 @@ static NSDictionary *serve(NSDictionary *request) {
         for (id extension in found) [names addObject:call(extension, "identifier") ?: @"?"];
         return problem ? @{@"error": problem.description} : @{@"extensions": names};
     }
-    if ([op isEqual:@"signal"])
-        return kill([request[@"pid"] intValue], [request[@"signal"] intValue]) ? @{@"error": @(strerror(errno))} : @{@"ok": @YES};
+    if ([op isEqual:@"preference"]) {
+        // The mobile user's preference KEY of DOMAIN, in any host: written first if there is a value (a property list), then read.
+        CFStringRef domain = (__bridge CFStringRef)request[@"domain"], key = (__bridge CFStringRef)request[@"key"];
+        if (request[@"value"]) {
+            NSData *data = [[NSData alloc] initWithBase64EncodedString:request[@"value"] options:0];
+            id value = [NSPropertyListSerialization propertyListWithData:data options:0 format:NULL error:NULL];
+            CFPreferencesSetValue(key, (__bridge CFPropertyListRef)value, domain, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
+            CFPreferencesSynchronize(domain, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
+        }
+        id now = CFBridgingRelease(CFPreferencesCopyValue(key, domain, kCFPreferencesCurrentUser, kCFPreferencesAnyHost));
+        return @{@"value": now ? [now description] : @"none"};
+    }
+    if ([op isEqual:@"encoders"]) {
+        // The video encoders of the system, and what a frame of each codec comes to with them.
+        CFArrayRef list = NULL;
+        VTCopyVideoEncoderList(NULL, &list);
+        NSMutableArray *encoders = [NSMutableArray array];
+        for (NSDictionary *encoder in (__bridge NSArray *)list) [encoders addObject:[encoder description]];
+        if (list) CFRelease(list);
+        NSMutableDictionary *tried = [NSMutableDictionary dictionary];
+        for (int trial = 0; trial < 6; trial++) {
+            const CMVideoCodecType codec = (CMVideoCodecType[]){kCMVideoCodecType_H264, kCMVideoCodecType_HEVC, kCMVideoCodecType_JPEG}[trial % 3];
+            const uint32_t name = CFSwapInt32HostToBig(codec);
+            NSString *key = [NSString stringWithFormat:@"%.4s%s", (const char *)&name, trial < 3 ? "" : ", low latency"];
+            NSDictionary *specification = trial < 3 ? nil : @{(id)kVTVideoEncoderSpecification_EnableLowLatencyRateControl: @YES};
+            VTCompressionSessionRef session = NULL;
+            OSStatus status = VTCompressionSessionCreate(NULL, 1280, 720, codec, (__bridge CFDictionaryRef)specification, NULL, NULL, NULL, NULL, &session);
+            if (status || !session) {tried[key] = [NSString stringWithFormat:@"no session: %d", (int)status]; continue;}
+            VTSessionSetProperty(session, kVTCompressionPropertyKey_RealTime, kCFBooleanTrue);
+            VTSessionSetProperty(session, kVTCompressionPropertyKey_AverageBitRate, (__bridge CFTypeRef)@4000000);
+            VTSessionSetProperty(session, kVTCompressionPropertyKey_ExpectedFrameRate, (__bridge CFTypeRef)@30);
+            CFTypeRef encoder = NULL;
+            VTSessionCopyProperty(session, kVTCompressionPropertyKey_EncoderID, NULL, &encoder);
+            CVPixelBufferRef picture = NULL;
+            CVPixelBufferCreate(NULL, 1280, 720, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, (__bridge CFDictionaryRef)@{(id)kCVPixelBufferIOSurfacePropertiesKey: @{}}, &picture);
+            __block NSString *outcome = @"nothing came";
+            const CFAbsoluteTime begin = CFAbsoluteTimeGetCurrent();
+            for (int frame = 0; frame < 30; frame++)
+                status = VTCompressionSessionEncodeFrameWithOutputHandler(session, picture, CMTimeMake(frame, 30), kCMTimeInvalid, NULL, NULL, ^(OSStatus result, VTEncodeInfoFlags flags, CMSampleBufferRef sample) {
+                    outcome = [NSString stringWithFormat:@"result %d, %zu bytes", (int)result, sample ? CMSampleBufferGetTotalSampleSize(sample) : 0];
+                });
+            VTCompressionSessionCompleteFrames(session, kCMTimeInvalid);
+            tried[key] = [NSString stringWithFormat:@"%@: status %d, %@, 30 frames in %.0f ms", CFBridgingRelease(encoder), (int)status, outcome, (CFAbsoluteTimeGetCurrent() - begin) * 1000];
+            CVPixelBufferRelease(picture);
+            VTCompressionSessionInvalidate(session);
+            CFRelease(session);
+        }
+        return @{@"encoders": encoders, @"tried": tried};
+    }
+    if ([op isEqual:@"gestalt"]) {
+        // What the device says of itself (MobileGestalt).
+        CFTypeRef (*copyAnswer)(CFStringRef, CFDictionaryRef) = (CFTypeRef (*)(CFStringRef, CFDictionaryRef))dlsym(dlopen("/usr/lib/libMobileGestalt.dylib", RTLD_NOW), "MGCopyAnswer");
+        // AVFoundation has a list of its own (AVGestalt), whose questions begin with AVGQ; "AVGQ" alone stands for them all.
+        void *capture = dlopen("/System/Library/PrivateFrameworks/AVFCapture.framework/AVFCapture", RTLD_NOW);
+        float (*number)(NSString *, float) = (float (*)(NSString *, float))dlsym(capture, "AVGestaltGetFloatAnswerWithDefault");
+        BOOL (*truth)(NSString *, BOOL) = (BOOL (*)(NSString *, BOOL))dlsym(capture, "AVGestaltGetBoolAnswerWithDefault");
+        int (*integer)(NSString *, int) = (int (*)(NSString *, int))dlsym(capture, "AVGestaltGetIntegerAnswerWithDefault");
+        NSArray *(*questions)(void) = (NSArray *(*)(void))dlsym(capture, "AVGestaltGetQuestions");
+        NSMutableDictionary *answers = [NSMutableDictionary dictionary];
+        NSArray *keys = request[@"keys"];
+        const bool known = number && truth && integer && questions;
+        if ([keys containsObject:@"AVGQ"] && known) keys = questions();
+        for (NSString *key in keys) {
+            if ([key hasPrefix:@"AVGQ"]) {
+                // A question of another kind gets the default back.
+                if (!known) answers[key] = @"unknown";
+                else if (truth(key, YES) == truth(key, NO)) answers[key] = truth(key, NO) ? @"yes" : @"no";
+                else if (integer(key, INT_MIN) != INT_MIN) answers[key] = @(integer(key, 0)).description;
+                else answers[key] = isnan(number(key, NAN)) ? @"none" : [NSString stringWithFormat:@"%g", (double)number(key, 0)];
+                continue;
+            }
+            id value = copyAnswer ? CFBridgingRelease(copyAnswer((__bridge CFStringRef)key, NULL)) : nil;
+            answers[key] = value ? [value description] : @"none";
+        }
+        return @{@"gestalt": answers};
+    }
+    if ([op isEqual:@"services"]) {
+        // The I/O registry's services of a class, with their properties.
+        NSMutableArray *found = [NSMutableArray array];
+        io_iterator_t iterator = 0;
+        IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching([request[@"class"] UTF8String]), &iterator);
+        for (io_service_t service; (service = IOIteratorNext(iterator)); IOObjectRelease(service)) {
+            io_name_t name = "";
+            CFMutableDictionaryRef properties = NULL;
+            IORegistryEntryGetName(service, name);
+            IORegistryEntryCreateCFProperties(service, &properties, NULL, 0);
+            [found addObject:[NSString stringWithFormat:@"%s %@", name, CFBridgingRelease(properties)]];
+        }
+        if (iterator) IOObjectRelease(iterator);
+        return @{@"services": found};
+    }
+    if ([op isEqual:@"signal"]) {
+        const pid_t pid = [request[@"pid"] intValue];
+        const int number = [request[@"signal"] intValue];
+        const double after = [request[@"after"] doubleValue]; // so that a log can follow what happens
+        if (after > 0) dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(after * NSEC_PER_SEC)), dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{kill(pid, number);});
+        else if (kill(pid, number)) return @{@"error": @(strerror(errno))};
+        return @{@"ok": @YES};
+    }
     if ([op isEqual:@"record"]) {
         // What LaunchServices says of an application or an extension: its record, or the error of the lookup, with and without its validation.
         workspace();   // loads the classes

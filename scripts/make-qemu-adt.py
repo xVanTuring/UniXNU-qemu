@@ -129,6 +129,9 @@ def main():
         # The values of make-sheng-adt.py and make-pipa-adt.py; MobileGestalt reads them from the tree.
         put(tree, 'model', b'iPad7,1\0')
         put(tree, 'target-type', b'J120\0')
+        # The first name is the hardware model (sysctl hw.model), by which AVFoundation, for one, looks up what the device can do.
+        put(tree, 'target-sub-type', b'J120AP\0')
+        put(tree, 'compatible', b'J120AP\0iPad7,1\0linux,dummy-virt\0')
         for key in ('certificate-production-status', 'effective-production-status-ap'):
             put(chosen, key, struct.pack('<I', 0))
         for key in ('certificate-security-mode', 'effective-security-mode-sep'):
@@ -140,6 +143,20 @@ def main():
                            ('artwork-scale-factor', struct.pack('<I', 2)), ('artwork-display-gamut', b'P3\0'),
                            ('compatible-device-fallback', b'iPad6,7\0'), ('thin-bezel', struct.pack('<I', 1))):
             put(product, key, value)
+        # What the original J120 tree (DeviceTree.j120ap.im4p) says the system's interface may do: picture in picture, slide over and split
+        # view. An empty value is a property without one.
+        for key, value in (('ui-pip', b''), ('ui-overlay-app', b''), ('ui-pinned-app', b''), ('ui-floating-live-app', b''),
+                           ('ui-background-quality', struct.pack('<I', 100)), ('ui-weather-quality', struct.pack('<I', 100))):
+            put(product, key, value)
+        # The cameras of package/Camera, in the words of that tree's node, without what they cannot do: focus, flash, bursts, slow motion.
+        if not any(c[0] == 'camera' for c in product[2]):
+            product[2].append(['camera', [('name', b'camera\0')] + [(key, struct.pack('<I', value)) for key, value in (
+                ('video-cap', 2), ('rear-max-video-zoom', 3), ('front-max-video-zoom', 1), ('rear-max-video-frame_rate', 30),
+                ('rear-max-video-fps-720p', 30), ('rear-max-video-fps-1080p', 30), ('front-max-video-fps-720p', 30),
+                ('front-max-video-fps-1080p', 30), ('post-effects', 1))], []])
+        # Where MobileGestalt reads that there is a camera on each side. No registers: there is no processor behind it.
+        if not any(c[0] == 'isp' for c in arm_io[2]):
+            arm_io[2].append(['isp', [('name', b'isp\0'), ('camera-front', struct.pack('<I', 1)), ('camera-rear', struct.pack('<I', 1))], []])
         if not any(c[0] == 'buttons' for c in tree[2]):
             tree[2].append(['buttons', [('name', b'buttons\0'), ('compatible', b'buttons\0'),
                                         ('device_type', b'buttons\0'), ('button-names', b'hold\0voldown\0volup\0'),

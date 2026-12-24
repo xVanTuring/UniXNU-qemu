@@ -3,7 +3,11 @@
 
   guest-agent.py [--run RUN_DIR] log [--match TEXT] [--seconds N] [--debug]
   guest-agent.py ls PATH | get PATH [FILE] | put FILE PATH [MODE] | push DIRECTORY PATH | remove PATH
-  guest-agent.py extensions POINT | signal PID [NUMBER]             an extension point's extensions; kill(2) as mobile
+  guest-agent.py preference DOMAIN KEY [FILE]                        the mobile user's preference, set to the property list FILE first
+  guest-agent.py encoders                                            the video encoders, and a trial of each codec
+  guest-agent.py gestalt KEY...                                      what the device says of itself (MobileGestalt)
+  guest-agent.py services CLASS                                      the I/O registry's services of a class
+  guest-agent.py extensions POINT | signal PID [NUMBER [SECONDS]]   an extension point's extensions; kill(2) as mobile
   guest-agent.py volume PATH                                         the volume of a path
   guest-agent.py database                                            LaunchServices' database as text
   guest-agent.py crashes [PROCESS]                                   crash reports, the crashed thread's frames
@@ -23,7 +27,7 @@ parser.add_argument('--run', type=Path)
 parser.add_argument('--match', default='')
 parser.add_argument('--seconds', type=float, default=20)
 parser.add_argument('--debug', action='store_true', help='log: the messages of level Info and Debug too (the first log of a boot decides)')
-parser.add_argument('op', choices=('log', 'ls', 'get', 'put', 'push', 'remove', 'volume', 'database', 'extensions', 'signal', 'crashes', 'apps', 'open', 'record'))
+parser.add_argument('op', choices=('log', 'ls', 'get', 'put', 'push', 'remove', 'volume', 'database', 'extensions', 'signal', 'preference', 'services', 'gestalt', 'encoders', 'crashes', 'apps', 'open', 'record'))
 parser.add_argument('arguments', nargs='*')
 args = parser.parse_args()
 run = args.run or max((ROOT.parent / 'run').iterdir())
@@ -109,8 +113,21 @@ try:
         print(ask('volume', path=given[0])['volume'])
     elif args.op == 'extensions':
         print('\n'.join(sorted(ask('extensions', point=given[0])['extensions'])))
+    elif args.op == 'preference':
+        value = {'value': base64.b64encode(Path(given[2]).read_bytes()).decode()} if len(given) > 2 else {}
+        print(ask('preference', domain=given[0], key=given[1], **value)['value'])
+    elif args.op == 'encoders':
+        reply = ask('encoders')
+        print('\n'.join(reply['encoders']))
+        for key, value in sorted(reply['tried'].items()):
+            print(f'{key}: {value}')
+    elif args.op == 'gestalt':
+        for key, value in sorted(ask('gestalt', keys=given)['gestalt'].items()):
+            print(f'{key} = {value}')
+    elif args.op == 'services':
+        print('\n'.join(ask('services', **{'class': given[0]})['services']))
     elif args.op == 'signal':
-        ask('signal', pid=int(given[0]), signal=int(given[1]) if len(given) > 1 else 15)
+        ask('signal', pid=int(given[0]), signal=int(given[1]) if len(given) > 1 else 15, after=float(given[2]) if len(given) > 2 else 0)
     elif args.op == 'database':
         ask('database', path='/private/var/tmp/launchservices.txt')
         sys.stdout.buffer.write(base64.b64decode(ask('get', path='/private/var/tmp/launchservices.txt')['data']))

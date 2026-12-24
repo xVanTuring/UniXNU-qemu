@@ -200,7 +200,8 @@ def agent():
     sdk = subprocess.check_output(['xcrun', '--sdk', 'iphoneos', '--show-sdk-path'], text=True).strip()
     executable = AGENT / 'guestagent'
     run(['xcrun', 'clang', '-target', 'arm64-apple-ios17.0', '-isysroot', sdk, '-fobjc-arc', '-O1', '-Wall', '-Wextra', '-Werror',
-         '-Wno-unused-parameter', ROOT / 'kits/qemu/GuestAgent/GuestAgent.m', '-framework', 'Foundation', '-o', executable])
+         '-Wno-unused-parameter', ROOT / 'kits/qemu/GuestAgent/GuestAgent.m', '-framework', 'IOKit', '-framework', 'CoreFoundation', '-framework', 'Foundation',
+         '-framework', 'CoreMedia', '-framework', 'CoreVideo', '-framework', 'VideoToolbox', '-o', executable])
     entitlements = AGENT / 'entitlements.plist'
     entitlements.write_bytes(plistlib.dumps({
         'platform-application': True, 'com.apple.private.security.storage.AppDataContainers': True,
@@ -245,6 +246,61 @@ def camera():
     run(['codesign', '--force', '--sign', '-', '--pagesize', '4096', '--identifier', 'tech.xvanturing.camera', '--entitlements', entitlements, executable])
     detail = subprocess.run(['codesign', '--display', '--verbose=4', executable], capture_output=True, text=True, check=True).stderr
     return re.search(r'^CDHash=([a-f0-9]{40})$', detail, re.M)[1]
+
+
+MEDIACAPTURE = OUT / 'mediacapture'
+
+
+def camera_plugin():
+    # package/Camera/CameraPlugin.m, shown in /System/Library/MediaCapture.
+    shutil.rmtree(MEDIACAPTURE, ignore_errors=True)
+    MEDIACAPTURE.mkdir(parents=True)
+    sdk = subprocess.check_output(['xcrun', '--sdk', 'iphoneos', '--show-sdk-path'], text=True).strip()
+    library = MEDIACAPTURE / 'H16ISP.mediacapture'
+    run(['xcrun', 'clang', '-target', 'arm64-apple-ios17.0', '-isysroot', sdk, '-dynamiclib', '-fobjc-arc', '-O1', '-Wall', '-Wextra', '-Werror',
+         '-Wno-unused-parameter', '-fvisibility=hidden', '-install_name', '/System/Library/MediaCapture/H16ISP.mediacapture',
+         ROOT / 'kits/qemu/Camera/CameraPlugin.m', '-framework', 'Foundation', '-framework', 'CoreFoundation', '-o', library])
+    run(['codesign', '--force', '--sign', '-', '--pagesize', '4096', '--identifier', 'tech.xvanturing.camera.plugin', library])
+    detail = subprocess.run(['codesign', '--display', '--verbose=4', library], capture_output=True, text=True, check=True).stderr
+    return re.search(r'^CDHash=([a-f0-9]{40})$', detail, re.M)[1]
+
+
+# package/Camera/Camera.m, in this order: from the smallest size, as mediaserverd sorts them. The camera has each in video range ('420v') and
+# in full range ('420f'), the table only the first: mediaserverd adds the second to it itself, with the first one's number, which
+# package/Camera/CameraPlugin.m puts right.
+CAMERA_FORMATS = [(640, 480), (1280, 720), (1440, 1080), (1920, 1080)]
+
+
+def camera_sources():
+    # mediaserverd's table of cameras, the preference CaptureSourceInfo of com.apple.cameracapture.volatile. It makes one itself for the
+    # camera hardware it finds and lists a camera extension's as external ones, which Camera and most applications leave alone. This one
+    # has the extension's two as the iPad's back and front wide-angle camera: the keys and values are those it makes for them itself, but
+    # for the kind (DeviceType 2, not 15), the position and the names. It takes the table for its own while the OS build and the model
+    # fit. Without HEVC, which would need the encoder of an iPad's chip.
+    presets = {
+        (640, 480): ['AVCaptureSessionPreset640x480'], (1280, 720): ['AVCaptureSessionPresetiFrame1280x720', 'AVCaptureSessionPreset1280x720'],
+        (1920, 1080): ['AVCaptureSessionPreset1920x1080', 'AVCaptureSessionPresetHigh'], (1440, 1080): ['AVCaptureSessionPresetPhoto']}
+    formats = []
+    for index, (width, height) in enumerate(CAMERA_FORMATS):
+        names, code = presets[width, height], int.from_bytes(b'420v', 'big')
+        formats.append({
+            'Index': 2 * index, 'Name': f'{width}x{height}_30', 'Width': width, 'Height': height, 'SensorWidth': width, 'SensorHeight': height,
+            'PixelFormatType': code, 'NativeFormatCodecType': code, 'VideoMinFrameRate': 1, 'VideoMaxFrameRate': 30,
+            'CaptureStillsFromVideoStream': True, 'MultiCamSupported': True, 'AVCaptureSessionPresets': names,
+            'VideoDefaultMinFrameRatesForPresets': {n: 15 if n.endswith('Photo') else 24 for n in names},
+            'VideoDefaultMaxFrameRatesForPresets': {n: 30 for n in names}})
+        if (width, height) == (1920, 1080):
+            formats[-1]['DefaultActiveFormat'] = True
+    sources = []
+    for place, (name, device) in enumerate([('Back Camera', '7D2C6B0A-5C1E-4C0B-9B53-51454D550001'), ('Front Camera', '7D2C6B0A-5C1E-4C0B-9B53-51454D550002')]):
+        identifier = f'com.apple.avfoundation.avcapturedevice.built-in_video:{place}'
+        sources.append({'MediaType': 'vide', 'Formats': formats, 'Attributes': {
+            'CaptureDeviceID': device, 'UniqueID': identifier, 'ModelID': identifier, 'Manufacturer': 'Apple Inc.', 'LocalizedName': name,
+            'NonLocalizedName': name, 'DeviceType': 2, 'SourceType': 1, 'Position': place + 1, 'HEVC': False, 'PrefersHEVC': False, 'HEIF': False, 'Exposure': 0,
+            'Focus': 0, 'ManualFocus': 0, 'WhiteBalance': 0, 'DefaultWhiteBalanceGains': struct.pack('<3f', 1, 1, 1), 'Flash': False}})
+    return {'VolatileDomainMigrationCompleted': True, 'CaptureSourceInfo': {
+        'Version': 197, 'BuildVersion': '21H461', 'DeviceModel': 'J120', 'ExperimentsEnabled': False, 'Sources': sources,
+        'CommonSettings': {'HEVCPreferred': False, 'wideColorSupported': True}}}
 
 
 APPLICATIONS = OUT / 'applications'
@@ -336,7 +392,8 @@ def seed():
             shutil.copytree(BUNDLE, target, symlinks=False)
             for path in [target, *target.rglob('*')]:
                 os.chmod(path, 0o755 if path.is_dir() or path.name == 'QemuMetal' else 0o644)
-            for source, place in [*extra, (APPLICATIONS, 'applications'), (LIBEXEC, 'libexec')]:
+            for source, place in [*extra, (APPLICATIONS, 'applications'), (LIBEXEC, 'libexec'),
+                                  (MEDIACAPTURE, 'mediacapture')]:
                 target = mount / 'ngpu' / place
                 shutil.rmtree(target, ignore_errors=True)
                 target.parent.mkdir(parents=True, exist_ok=True)
@@ -357,6 +414,14 @@ def seed():
                 (logging / 'Subsystems').mkdir(exist_ok=True)
                 (logging / f'Subsystems/{subsystem}.plist').write_bytes(
                     plistlib.dumps({'DEFAULT-OPTIONS': {'Level': {'Enable': 'Debug', 'Persist': 'Debug'}}}))
+            # The table of cameras, and Settings > Camera > Formats > Most Compatible (JPEG and H.264).
+            for domain, values in (('com.apple.cameracapture.volatile', camera_sources()),
+                                   ('com.apple.camera', {'CAMUserPreferenceCaptureEncodingBehavior': 1,
+                                                         'CAMUserPreferenceDidPerformSpatialOverCaptureHighEfficiencyUpgrade': True})):
+                preference = mount / f'mobile/Library/Preferences/{domain}.plist'
+                preference.parent.mkdir(parents=True, exist_ok=True)
+                preference.write_bytes(plistlib.dumps(values, fmt=plistlib.FMT_BINARY))
+                os.chmod(preference, 0o644)
             # FairPlay's daemon cannot run without its kernel extension, and launchd holds a request to it until it does: lockdownd waits,
             # accountsd waits on lockdownd, and Notes and the widgets on accountsd. Disabled, the service does not exist and they go on.
             jobs = mount / 'db/com.apple.xpc.launchd/disabled.plist'
@@ -388,7 +453,7 @@ def seed():
 
 def guest():
     OUT.mkdir(parents=True, exist_ok=True)
-    trust(bundle(), agent(), camera(), *applications())
+    trust(bundle(), agent(), camera(), camera_plugin(), *applications())
     seed()
 
 

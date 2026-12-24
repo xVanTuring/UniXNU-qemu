@@ -28,6 +28,7 @@ volatile char native_qemu_metal_owners[QM_SLOTS][17];   // the process of each s
 IOService *native_qemu_metal_accelerator_allocate(void);
 unsigned native_qemu_metal_accelerator_instance_size(void);
 IOService *native_qemu_metal_grant_allocate(void);
+IOService *native_qemu_camera_allocate(void);
 void proc_selfname(char *buffer, int size);
 }
 
@@ -74,6 +75,15 @@ public:
     IOReturn newUserClient(task_t owningTask, void *securityID, UInt32 type, OSDictionary *properties, IOUserClient **handler) APPLE_KEXT_OVERRIDE;
 };
 OSDefineMetaClassAndStructors(QemuMetalGrant, IOService)
+
+// Stands where an image signal processor's driver would. mediaserverd clears its table of cameras when it starts, unless a driver by one of
+// Apple's names has its firmware loaded, and the table is where the camera service's two are the back and the front camera
+// (build-qemu-metal.py camera_sources). Of those names this one has no plug-in in this OS, so the one loaded for it is this board's own
+// (package/Camera/CameraPlugin.m).
+class AppleH16CamIn : public IOService {
+    OSDeclareDefaultStructors(AppleH16CamIn)
+};
+OSDefineMetaClassAndStructors(AppleH16CamIn, IOService)
 
 static IOReturn openClient(IOService *provider, task_t owningTask, void *securityID, UInt32 type, IOUserClient **handler)
 {
@@ -184,3 +194,4 @@ IOReturn AGXDeviceUserClient::clientMemoryForType(UInt32 type, IOOptionBits *opt
 IOService *native_qemu_metal_accelerator_allocate(void) {return new AGXAccelerator;}
 unsigned native_qemu_metal_accelerator_instance_size(void) {return sizeof(AGXAccelerator);}
 IOService *native_qemu_metal_grant_allocate(void) {return new QemuMetalGrant;}
+IOService *native_qemu_camera_allocate(void) {return new AppleH16CamIn;}
