@@ -273,6 +273,16 @@ def seed():
             logging = mount / 'preferences/Logging'
             logging.mkdir(parents=True, exist_ok=True)
             (logging / 'com.apple.system.logging.plist').write_bytes(plistlib.dumps({'Enable-Private-Data': True}))
+            # FairPlay's daemon cannot run without its kernel extension, and launchd holds a request to it until it does: lockdownd waits,
+            # accountsd waits on lockdownd, and Notes and the widgets on accountsd. Disabled, the service does not exist and they go on.
+            jobs = mount / 'db/com.apple.xpc.launchd/disabled.plist'
+            jobs.parent.mkdir(parents=True, exist_ok=True)
+            # launchd makes this list itself at its first start (the other three entries), over any there is, unless the marker is there.
+            jobs.write_bytes(plistlib.dumps({'com.apple.bootpd': True, 'com.apple.dhcp6d': True, 'com.apple.ftp-proxy-embedded': False,
+                                             'com.apple.fairplayd.A2': True}))
+            jobs.with_name('disabled.migrated').touch()
+            for file in (jobs, jobs.with_name('disabled.migrated')):
+                os.chmod(file, 0o644)
             for directory in (mount / 'ngpu/preboot', mount / 'ngpu/preboot/Cryptexes'):
                 os.chmod(directory, 0o755)
             # The render server picks a 10-bit "deep" and a compressed framebuffer unless told not to, and reads that when it starts,
