@@ -178,8 +178,9 @@ if args.shared_window:
                 '-fw_cfg', f'name=opt/org.unixnu/shared-window,string={SHARED_WINDOW:x}:{args.shared_window << 20:x}:'
                            f'{args.shared_window_cache}']
     if args.metal and args.metal_clients:
-        # package/QemuMetal/QemuMetalPublish.cpp publishes a grant for each.
-        command += ['-fw_cfg', f'name=opt/org.unixnu/metal-clients,string={args.metal_clients}']
+        # package/QemuMetal/QemuMetalPublish.cpp publishes a grant for each. QEMU reads a doubled comma as a literal one.
+        clients = args.metal_clients.replace(',', ',,')
+        command += ['-fw_cfg', f'name=opt/org.unixnu/metal-clients,string={clients}']
 if args.os_root:
     # The whole disk image as the host sees it, read through its read-only attachment; the policy that
     # build-owner-os-policy.py signed covers exactly these bytes.
