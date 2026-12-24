@@ -802,6 +802,14 @@ static NmbTexture *textureOnBuffer(NmbBuffer *buffer, const struct NmbTextureDes
     Reply reply;
     return call(QM_TEXTURE_ON_BUFFER, request, reply) ? textureReply(reply, buffer->guest ? buffer : nullptr) : nullptr;
 }
+// A texture over every plane of the surface that `buffer` imports (QemuMetalLibraries.mm surfaceTexture); the planes' offsets are in it.
+extern "C" void *qemu_metal_planar_texture(void *surface, QMPlanar *request) {
+    NmbBuffer *buffer = static_cast<NmbBuffer *>(surface);
+    if (!buffer || !request) return refuse<NmbTexture>("no surface");
+    for (uint64_t i = 0; i < request->count && i < 4; i++) request->planes[i].offset += buffer->offset;
+    Reply reply;
+    return call(QM_PLANAR_TEXTURE, *request, reply) ? textureReply(reply, buffer->guest ? buffer : nullptr) : nullptr;
+}
 NmbTexture *nmb_texture_new_on_buffer(NmbBuffer *buffer, const struct NmbTextureDescriptor *descriptor, uint64_t offset, uint64_t bytes_per_row,
                                       bool iosurface) {
     return textureOnBuffer(buffer, descriptor, offset, bytes_per_row, 0, iosurface);
@@ -1203,17 +1211,29 @@ static NmbEncoder *openEncoder(NmbCommandBuffer *commandBuffer, int kind, uint32
 }
 NmbEncoder *nmb_compute_encoder_new(NmbCommandBuffer *commandBuffer) {return openEncoder(commandBuffer, 0, QC_COMPUTE, nullptr, 0);}
 NmbEncoder *nmb_blit_encoder_new(NmbCommandBuffer *commandBuffer) {return openEncoder(commandBuffer, 2, QC_BLIT, nullptr, 0);}
+// The resolve targets of the pass being opened on this thread: eight colours, depth, stencil. The frontend's pass has no field for them
+// (QemuMetalLibraries.mm renderEncoder).
+static thread_local const QemuMetalResolve *tResolves;
+extern "C" void qemu_metal_set_resolves(const QemuMetalResolve *resolves) {tResolves = resolves;}
 NmbEncoder *nmb_render_encoder_new(NmbCommandBuffer *commandBuffer, const struct NmbRenderPassDescriptor *d) {
     if (!commandBuffer || !d) return refuse<NmbEncoder>("no command buffer or pass");
     QCRenderPass pass = {};
-    auto attachment = [&](const NmbPassAttachment &in, QCAttachment &out) {
+    auto attachment = [&](const NmbPassAttachment &in, QCAttachment &out, unsigned slot) {
         out = {in.texture ? in.texture->handle : 0, in.level, in.slice, in.depth_plane, in.load, in.store,
-               {in.clear[0], in.clear[1], in.clear[2], in.clear[3]}};
+               {in.clear[0], in.clear[1], in.clear[2], in.clear[3]}, 0, 0, 0, 0};
         use(commandBuffer, in.texture, true);
+        if (!tResolves || !tResolves[slot].texture) return;
+        const QemuMetalResolve &resolve = tResolves[slot];
+        NmbTexture *texture = static_cast<NmbTexture *>(resolve.texture);
+        out.resolve = texture->handle;
+        out.resolveLevel = resolve.level;
+        out.resolveSlice = resolve.slice;
+        out.resolveDepthPlane = resolve.depthPlane;
+        use(commandBuffer, texture, true);
     };
-    for (unsigned i = 0; i < 8; i++) attachment(d->colors[i], pass.colors[i]);
-    attachment(d->depth, pass.depth);
-    attachment(d->stencil, pass.stencil);
+    for (unsigned i = 0; i < 8; i++) attachment(d->colors[i], pass.colors[i], i);
+    attachment(d->depth, pass.depth, 8);
+    attachment(d->stencil, pass.stencil, 9);
     pass.width = d->width;
     pass.height = d->height;
     pass.arrayLength = d->array_length;

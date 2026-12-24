@@ -87,6 +87,7 @@ enum QMOp {
     QM_STITCHED_LIBRARY,         // QMStitched, its function handles, its graphs -> handle, uint64_t count, then the names (QM_LIBRARY's)
     QM_EXTERN_NAMES,             // uint64_t library -> uint64_t count, then count NUL-terminated names (externFunctionNames)
     QM_SOURCE_LIBRARY,           // QMSource, then its macros -> handle, uint64_t count, then the names (QM_LIBRARY's)
+    QM_PLANAR_TEXTURE,           // QMPlanar -> handle, QMTextureDescriptor (as made)
 };
 enum {QM_FAILED = -1, QM_UNKNOWN = -2, QM_NOT_FOUND = -3};   // QM_NOT_FOUND: a function name the library has not (its text is Metal's)
 
@@ -103,6 +104,10 @@ struct QMTextureDescriptor {uint64_t type, format, width, height, depth, levels,
 struct QMTexture {QMTextureDescriptor descriptor;};
 // A linear texture over window bytes: a buffer (offset is the window's) or the shadow of an IOSurface.
 struct QMTextureOnBuffer {QMTextureDescriptor descriptor; uint64_t offset, bytesPerRow, bytesPerImage, surface;};
+// A texture over a surface of several planes in one of Metal's formats that take them all (WebKit's layers with alpha: ten-bit colour in one,
+// alpha in the other). The window cannot back it: the Mac makes a surface of its own and copies the planes before each use.
+struct QMPlane {uint64_t offset, bytesPerRow, width, height, bytesPerElement;};   // offset in the window
+struct QMPlanar {QMTextureDescriptor descriptor; uint64_t pixelFormat, count; QMPlane planes[4];};   // pixelFormat: the surface's, four characters
 struct QMTextureView {uint64_t texture, format, kind, levels[2], slices[2], whole;};
 // The texture region (x, y, z, width, height, depth), its level and slice, and the window's staging bytes in rows.
 struct QMTextureBytes {uint64_t texture, region[6], level, slice, offset, bytesPerRow, bytesPerImage, length;};
@@ -189,7 +194,9 @@ struct QCBind {uint64_t stage, index, value;};      // stage: 0 compute, 1 verte
 struct QCDispatch {uint64_t size[3], perGroup[3], threads;};
 struct QCDraw {uint64_t primitive, start, count, instances, baseInstance;};
 struct QCDrawIndexed {uint64_t primitive, count, indexType, indices, instances; int64_t baseVertex; uint64_t baseInstance;};
-struct QCAttachment {uint64_t texture, level, slice, depthPlane, load, store; double clear[4];};
+struct QCAttachment {uint64_t texture, level, slice, depthPlane, load, store; double clear[4]; uint64_t resolve, resolveLevel, resolveSlice, resolveDepthPlane;};
+// In the guest only: a resolve target on its way from the frontend's descriptor to QCAttachment; texture is an NmbTexture.
+struct QemuMetalResolve {void *texture; uint64_t level, slice, depthPlane;};
 struct QCRenderPass {QCAttachment colors[8], depth, stencil; uint64_t width, height, arrayLength, samples, visibility;};
 struct QCCopyTexture {uint64_t source, sourceSlice, sourceLevel, sourceOrigin[3], size[3], destination, destinationSlice, destinationLevel,
                       destinationOrigin[3];};

@@ -47,7 +47,7 @@ def host():
     OUT.mkdir(parents=True, exist_ok=True)
     run(['xcrun', 'clang', '-O1', '-g', '-c', ROOT / 'kits/AirNir/Library.c', '-o', OUT / 'Library.o'])
     run(['xcrun', 'clang++', *FLAGS, '-fobjc-arc', '-I', KIT, '-I', ROOT / 'kits/AirNir', KIT / 'QemuMetalHost.mm', OUT / 'Library.o',
-         '-framework', 'Foundation', '-framework', 'Metal', '-o', OUT / 'qemu-metal-host'])
+         '-framework', 'Foundation', '-framework', 'Metal', '-framework', 'IOSurface', '-o', OUT / 'qemu-metal-host'])
     return OUT / 'qemu-metal-host'
 
 

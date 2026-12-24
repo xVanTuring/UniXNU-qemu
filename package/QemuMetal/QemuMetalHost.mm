@@ -9,6 +9,7 @@
 // bytes (an IOSurface's shadow) is a linear texture on it: the GPU reads and writes the guest's memory where it lies. Libraries arrive as
 // the guest's metallib files; an iPadOS library is universal, and its AIR slice (kits/AirNir/Library.h) is what this Mac compiles.
 #import <Foundation/Foundation.h>
+#import <IOSurface/IOSurface.h>
 #import <Metal/Metal.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
@@ -180,6 +181,62 @@ static bool answerSelector(const char *name, bool argument, uint64_t value, uint
     }
 }
 
+// ---- surfaces of several planes ----
+// Such a texture lies over a surface of this Mac's; the guest's planes are in the window and are copied into it when a command buffer uses it,
+// and back once one has drawn into it.
+static char kPlanes;
+static bool copyPlanes(id<MTLTexture> texture, bool back) {
+    for (id<MTLTexture> t = texture; t; t = t.parentTexture) {
+        NSData *held = objc_getAssociatedObject(t, &kPlanes);
+        if (!held) continue;
+        const QMPlanar &f = *(const QMPlanar *)held.bytes;
+        IOSurfaceRef surface = t.iosurface;
+        IOSurfaceLock(surface, 0, nullptr);
+        for (uint64_t i = 0; i < f.count; i++) {
+            const QMPlane &plane = f.planes[i];
+            auto *to = (unsigned char *)IOSurfaceGetBaseAddressOfPlane(surface, i);
+            const size_t row = IOSurfaceGetBytesPerRowOfPlane(surface, i), bytes = MIN(row, plane.bytesPerRow);
+            unsigned char *window = gWindow + QM_HEAP + heapOffset(plane.offset, plane.bytesPerRow * plane.height);
+            for (uint64_t y = 0; y < plane.height; y++)
+                if (back) memcpy(window + y * plane.bytesPerRow, to + y * row, bytes);
+                else memcpy(to + y * row, window + y * plane.bytesPerRow, bytes);
+        }
+        IOSurfaceUnlock(surface, 0, nullptr);
+        return true;
+    }
+    return false;
+}
+static void refreshPlanes(id<MTLTexture> texture) {copyPlanes(texture, false);}
+static id<MTLTexture> planarTexture(const QMPlanar &f) {
+    if (!f.count || f.count > 4) refuse("a surface with too many planes");
+    NSMutableArray *planes = [NSMutableArray array];
+    size_t total = 0;
+    for (uint64_t i = 0; i < f.count; i++) {
+        const QMPlane &plane = f.planes[i];
+        if (!plane.width || !plane.height || plane.width > 16384 || plane.height > 16384 || !plane.bytesPerElement || plane.bytesPerElement > 16)
+            refuse("a bad surface plane");
+        heapOffset(plane.offset, plane.bytesPerRow * plane.height);
+        // iPadOS reports one byte an element for the colour plane of 'b3a8' (a word, with alpha apart), and the driver goes by it.
+        const uint64_t element = f.pixelFormat == 'b3a8' ? (i ? 1 : 4) : plane.bytesPerElement;
+        const size_t row = IOSurfaceAlignProperty(kIOSurfacePlaneBytesPerRow, MAX(plane.width * element, plane.bytesPerRow)), size = row * plane.height;
+        const size_t offset = IOSurfaceAlignProperty(kIOSurfacePlaneOffset, total);
+        [planes addObject:@{(id)kIOSurfacePlaneWidth: @(plane.width), (id)kIOSurfacePlaneHeight: @(plane.height),
+                            (id)kIOSurfacePlaneBytesPerElement: @(element), (id)kIOSurfacePlaneBytesPerRow: @(row),
+                            (id)kIOSurfacePlaneOffset: @(offset), (id)kIOSurfacePlaneSize: @(size)}];
+        total = offset + size;
+    }
+    MTLTextureDescriptor *d = textureDescriptor(f.descriptor);
+    d.resourceOptions = (d.resourceOptions & ~MTLResourceStorageModeMask) | MTLResourceStorageModeShared;
+    IOSurfaceRef surface = IOSurfaceCreate((__bridge CFDictionaryRef)@{
+        (id)kIOSurfaceWidth: @(d.width), (id)kIOSurfaceHeight: @(d.height), (id)kIOSurfacePixelFormat: @(f.pixelFormat),
+        (id)kIOSurfacePlaneInfo: planes, (id)kIOSurfaceAllocSize: @(IOSurfaceAlignProperty(kIOSurfaceAllocSize, total))});
+    if (!surface) refuse("no surface for the planes");
+    id<MTLTexture> texture = [gDevice newTextureWithDescriptor:d iosurface:surface plane:0];
+    CFRelease(surface);
+    if (texture) objc_setAssociatedObject(texture, &kPlanes, [NSData dataWithBytes:&f length:sizeof f], OBJC_ASSOCIATION_RETAIN);
+    return texture;
+}
+
 // ---- commands ----
 struct Encoding {
     id<MTLCommandBuffer> commandBuffer;
@@ -188,7 +245,8 @@ struct Encoding {
     id<MTLBlitCommandEncoder> blit;
     uint64_t width = 0, height = 0;                 // the render pass's, to keep scissors inside it
     uint64_t visibility = QM_NONE;
-    std::vector<std::pair<id<MTLBuffer>, uint64_t>> visibilityCopies;   // a pass's results, into the window once complete
+    std::vector<std::pair<id<MTLBuffer>, uint64_t>> visibilityCopies;
+    std::vector<id<MTLTexture>> drawnPlanes;                      // targets over surfaces of several planes: copied back when done   // a pass's results, into the window once complete
     id<MTLCommandEncoder> current() const {return render ? (id<MTLCommandEncoder>)render : compute ? (id<MTLCommandEncoder>)compute : blit;}
     void end() {
         [current() endEncoding];
@@ -200,12 +258,23 @@ static MTLRenderPassDescriptor *passDescriptor(const QCRenderPass &p, Encoding &
     auto attach = [&](const QCAttachment &a, MTLRenderPassAttachmentDescriptor *out) {
         if (!a.texture) return;
         id<MTLTexture> texture = object<id<MTLTexture>>(a.texture, "attachment texture");
+        if (copyPlanes(texture, false)) e.drawnPlanes.push_back(texture);
         out.texture = texture;
         out.level = a.level;
         out.slice = a.slice;
         out.depthPlane = a.depthPlane;
         out.loadAction = (MTLLoadAction)a.load;
         out.storeAction = (MTLStoreAction)a.store;
+        if (a.resolve) {
+            out.resolveTexture = object<id<MTLTexture>>(a.resolve, "resolve texture");
+            if (copyPlanes(out.resolveTexture, false)) e.drawnPlanes.push_back(out.resolveTexture);
+            out.resolveLevel = a.resolveLevel;
+            out.resolveSlice = a.resolveSlice;
+            out.resolveDepthPlane = a.resolveDepthPlane;
+        } else if (a.store == MTLStoreActionMultisampleResolve || a.store == MTLStoreActionStoreAndMultisampleResolve) {
+            // This Mac's driver reads through the missing texture.
+            refuse("a resolve without a target");
+        }
         if (!e.width) {e.width = texture.width >> a.level ?: 1; e.height = texture.height >> a.level ?: 1;}
     };
     for (unsigned i = 0; i < 8; i++) {
@@ -324,7 +393,9 @@ static void encode(Encoding &e, uint32_t op, const unsigned char *body, uint32_t
     }
     case QC_TEXTURE: {
         const QCBind &b = take<QCBind>(body, bytes);
-        bind(e, b, nil, 0, b.value ? object<id<MTLTexture>>(b.value, "texture") : nil, nil, 1);
+        id<MTLTexture> texture = b.value ? object<id<MTLTexture>>(b.value, "texture") : nil;
+        refreshPlanes(texture);
+        bind(e, b, nil, 0, texture, nil, 1);
         break;
     }
     case QC_SAMPLER: {
@@ -503,8 +574,10 @@ static void commit(const QMCommit &c) {
         return;
     }
     auto copies = e.visibilityCopies;
+    auto drawnPlanes = e.drawnPlanes;
     [e.commandBuffer addCompletedHandler:^(id<MTLCommandBuffer> done) {
         const bool ok = done.status == MTLCommandBufferStatusCompleted;
+        for (id<MTLTexture> texture : drawnPlanes) copyPlanes(texture, true);
         if (ok)
             for (const auto &copy : copies) memcpy(gWindow + copy.second, copy.first.contents, 65536);
         if (!ok) note("command buffer %llu failed: %s", (unsigned long long)number, done.error.localizedDescription.UTF8String ?: "?");
@@ -594,6 +667,15 @@ static void handle(uint32_t op, const std::vector<unsigned char> &in, Out &out) 
         out.handle = keep(texture, "texture over the window");
         if (gVerbose) note("  texture %llu over %llx: format %lu %lux%lu row %llu usage %lu", out.handle, f.offset, (unsigned long)texture.pixelFormat,
                            (unsigned long)texture.width, (unsigned long)texture.height, f.bytesPerRow, (unsigned long)texture.usage);
+        describe(texture, out);
+        break;
+    }
+    case QM_PLANAR_TEXTURE: {
+        const QMPlanar &f = fields<QMPlanar>(in);
+        id<MTLTexture> texture = planarTexture(f);
+        out.handle = keep(texture, "texture over planes");
+        if (gVerbose) note("  texture %llu over %llu planes: format %lu %lux%lu", out.handle, f.count, (unsigned long)texture.pixelFormat,
+                           (unsigned long)texture.width, (unsigned long)texture.height);
         describe(texture, out);
         break;
     }
