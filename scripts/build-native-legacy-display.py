@@ -263,6 +263,9 @@ require(code(battery_obj.read_bytes(),macho(battery_obj.read_bytes()))==code(bat
 shared_window_source=ROOT/'kits/qemu/SharedWindow.cpp'
 shared_window_obj=OUT/'SharedWindow.o'
 run([str(shared_window_source) if str(arg)==str(source) else str(shared_window_obj) if str(arg)==str(OUT/'LegacyDisplayProbe.o') else arg for arg in cmd],cwd=r['directory'])
+clock_source=ROOT/'kits/qemu/Clock.cpp'
+clock_obj=OUT/'Clock.o'
+run([str(clock_source) if str(arg)==str(source) else str(clock_obj) if str(arg)==str(OUT/'LegacyDisplayProbe.o') else arg for arg in cmd],cwd=r['directory'])
 # The Metal accelerator (package/QemuMetal): its classes derive from the original IOAcceleratorES, bound to the audited original
 # constructor, destructor and metaclass as sheng's (build-native-adreno-accelerator.py), and their static initializer is staged for
 # QemuMetalPublish.cpp, which runs it once IOGPUFamily has loaded.
@@ -364,7 +367,7 @@ run([llvm/'llvm-objcopy','--remove-section=__DATA,__mod_init_func',
 require(code((keyevents/'NativeKeyStoreEvents.o').read_bytes(),macho((keyevents/'NativeKeyStoreEvents.o').read_bytes()))==
         code(keyevents_late.read_bytes(),macho(keyevents_late.read_bytes())),'Owned event-service instructions unchanged by late init staging')
 run(['xcrun','ar','rcs',archive,late,OUT/'original-bindings.o',OUT/'LegacyDisplayProbe.o',keystore_obj,keyevents_late,
-     hid_obj,touch_obj,virtio_input_obj,virtio_net_late,data_store_obj,battery_late,shared_window_obj,metal_publish_obj,accelerator_late,OUT/'accelerator-bindings.o',
+     hid_obj,touch_obj,virtio_input_obj,virtio_net_late,data_store_obj,battery_late,shared_window_obj,clock_obj,metal_publish_obj,accelerator_late,OUT/'accelerator-bindings.o',
      hid_devices_late,hid_dir/'NativeHidInput.late.o',hid_dir/'hid-original-bindings.o',
      audio_late,sound_obj,OUT/'NativeIOA2Core.o',OUT/'audio-bindings.o'])
 sources=[ROOT/'drivers/GopFramebuffer/NativeLegacyDisplay.cpp',ROOT/'drivers/GopFramebuffer/NativeLegacyRequest.h',source,

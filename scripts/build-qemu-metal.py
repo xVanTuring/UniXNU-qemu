@@ -236,7 +236,7 @@ def agent():
     executable = AGENT / 'guestagent'
     run(['xcrun', 'clang', '-target', 'arm64-apple-ios17.0', '-isysroot', sdk, '-fobjc-arc', '-O1', '-Wall', '-Wextra', '-Werror',
          '-Wno-unused-parameter', ROOT / 'kits/qemu/GuestAgent/GuestAgent.m', '-framework', 'IOKit', '-framework', 'CoreFoundation', '-framework', 'Foundation',
-         '-framework', 'CoreMedia', '-framework', 'CoreVideo', '-framework', 'VideoToolbox', '-o', executable])
+         '-framework', 'CoreMedia', '-framework', 'CoreVideo', '-framework', 'VideoToolbox', '-framework', 'CoreLocation', '-o', executable])
     entitlements = AGENT / 'entitlements.plist'
     entitlements.write_bytes(plistlib.dumps({
         'platform-application': True, 'com.apple.private.security.storage.AppDataContainers': True,
@@ -244,6 +244,7 @@ def agent():
         'com.apple.private.logging.admin': True, 'com.apple.private.logging.diagnostic': True, 'com.apple.private.logging.stream': True,
         'com.apple.private.coreservices.canmaplsdatabase': True, 'com.apple.lsapplicationworkspace.rebuildappdatabases': True,
         'com.apple.private.mobileinstall.allowedSPI': ['InstallForLaunchServices', 'Install', 'UninstallForLaunchServices', 'Uninstall'],
+        'com.apple.locationd.simulation': True, 'com.apple.locationd.authorizeapplications': True,
         'com.apple.springboard.launchapplications': True, 'com.apple.frontboard.launchapplications': True}))
     run(['codesign', '--force', '--sign', '-', '--pagesize', '4096', '--identifier', 'org.unixnu.guestagent', '--entitlements', entitlements, executable])
     detail = subprocess.run(['codesign', '--display', '--verbose=4', executable], capture_output=True, text=True, check=True).stderr
@@ -503,12 +504,16 @@ def seed():
                 (logging / 'Subsystems').mkdir(exist_ok=True)
                 (logging / f'Subsystems/{subsystem}.plist').write_bytes(
                     plistlib.dumps({'DEFAULT-OPTIONS': {'Level': {'Enable': 'Debug', 'Persist': 'Debug'}}}))
-            # The table of cameras, and Settings > Camera > Formats > Most Compatible (JPEG and H.264).
+            # The table of cameras, and Settings > Camera > Formats > Most Compatible (JPEG and H.264). SpringBoard hides the applications in
+            # /Applications that are not of the system, as those of install-app.py, unless told to show them.
             for domain, values in (('com.apple.cameracapture.volatile', camera_sources()),
+                                   ('com.apple.springboard', {'SBShowNonDefaultSystemApps': True}),
                                    ('com.apple.camera', {'CAMUserPreferenceCaptureEncodingBehavior': 1,
                                                          'CAMUserPreferenceDidPerformSpatialOverCaptureHighEfficiencyUpgrade': True})):
                 preference = mount / f'mobile/Library/Preferences/{domain}.plist'
                 preference.parent.mkdir(parents=True, exist_ok=True)
+                if preference.exists():         # SpringBoard's, of build-os-root.py
+                    values = {**plistlib.loads(preference.read_bytes()), **values}
                 preference.write_bytes(plistlib.dumps(values, fmt=plistlib.FMT_BINARY))
                 os.chmod(preference, 0o644)
             # The jobs that launchd does not start. FairPlay's daemon stays on: its kernel extension is there (board.toml).

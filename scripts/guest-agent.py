@@ -14,6 +14,7 @@
   guest-agent.py apps | open BUNDLE_ID | record BUNDLE_ID | refresh  LaunchServices; refresh: look through /Applications again
   guest-agent.py register APPLICATION [ENTITLEMENTS] | unregister APPLICATION   one application there; the entitlements, by bundle identifier, as JSON
   guest-agent.py terminate NAME                                      the mobile user's processes of that name
+  guest-agent.py location [FILE]                                     the iPad's location (scripts/qemu-location.py writes FILE)
   guest-agent.py history [--seconds N] [--match TEXT]               unified log entries already written (OSLogStore)
   guest-agent.py exec PATH [ARG...]                                  run a program as mobile; prints its output and exit status"""
 import argparse
@@ -34,12 +35,15 @@ parser.add_argument('--run', type=Path)
 parser.add_argument('--match', default='')
 parser.add_argument('--seconds', type=float, default=20)
 parser.add_argument('--debug', action='store_true', help='log: the messages of level Info and Debug too (the first log of a boot decides)')
-parser.add_argument('op', choices=('log', 'history', 'exec', 'ls', 'get', 'put', 'push', 'remove', 'volume', 'database', 'extensions', 'signal', 'preference', 'services', 'gestalt', 'encoders', 'crashes', 'apps', 'open', 'record', 'refresh', 'register', 'unregister', 'terminate'))
+parser.add_argument('op', choices=('log', 'history', 'exec', 'ls', 'get', 'put', 'push', 'remove', 'volume', 'database', 'extensions', 'signal', 'preference', 'services', 'gestalt', 'encoders', 'crashes', 'apps', 'open', 'record', 'refresh', 'register', 'unregister', 'terminate', 'location'))
 parser.add_argument('arguments', nargs='*')
 args = parser.parse_args()
 run = run_directory(args.run)
 connection = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-connection.connect(str(run / 'agent.sock'))
+try:
+    connection.connect(str(run / 'agent.sock'))
+except OSError as error:
+    sys.exit(f'no helper to talk to: is a guest running with --agent, and no other tool using it? ({error.strerror})')
 held = b''
 
 
@@ -165,6 +169,8 @@ try:
         ask('refresh')
     elif args.op == 'register':
         ask('register', path=given[0], entitlements=json.loads(Path(given[1]).read_text()) if len(given) > 1 else {})
+    elif args.op == 'location':
+        print(ask('location', **(json.loads(Path(given[0]).read_text()) if given else {}))['services'])
     elif args.op == 'terminate':
         ask('terminate', name=given[0])
     elif args.op == 'database':

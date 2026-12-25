@@ -8,11 +8,13 @@
 //   {"op":"encoders"}                                                         video encoders, and a trial of each codec
 //   {"op":"gestalt","keys":[...]}                                             MobileGestalt's answers, and AVFoundation's to AVGQ...
 //   {"op":"preference","domain":...,"key":...,"value":base64 plist} {"op":"services","class":...}   cfprefsd; the I/O registry
+//   {"op":"location","points":[[latitude,longitude,altitude,course,speed],...],"repeat":false}   where the iPad is, a point a second; no points: ends
 //   {"op":"volume","path":...}                                                  the volume of a path
 //   {"op":"apps"} {"op":"open","bundle":...} {"op":"record","bundle":...}      LaunchServices: list, launch, look up
 // launchd starts only the jobs of its signed cache, so the helper starts in the place of one of them, a daemon of the application cryptex
 // (which is on the Data volume here): it leaves a copy of itself running and becomes that daemon, webbookmarksd.original next to it. The
 // copy runs as mobile, trusted by its CDHash (scripts/build-qemu-metal.py), and does nothing without that connection.
+#import <CoreLocation/CoreLocation.h>
 #import <Foundation/Foundation.h>
 #import <IOKit/IOKitLib.h>
 #import <VideoToolbox/VideoToolbox.h>
@@ -114,6 +116,59 @@ static void startLog(NSString *match, BOOL debug, double seconds) {
 static id workspace(void) {
     dlopen("/System/Library/Frameworks/CoreServices.framework/CoreServices", RTLD_NOW);
     return call(NSClassFromString(@"LSApplicationWorkspace"), "defaultWorkspace");
+}
+static void tell(id target, const char *selector) {     // a method without a result, which ARC must not take for an object
+    ((void (*)(id, SEL))objc_msgSend)(target, sel_registerName(selector));
+}
+// The simulated location of CoreLocation, which Xcode sets on a device too: every application and the system get it, marked as simulated. The
+// last point stays until the next request; without points the iPad has no location again.
+static NSDictionary *locate(NSArray<NSArray<NSNumber *> *> *points, BOOL repeat) {
+    static id simulation;
+    static dispatch_source_t timer;
+    static dispatch_queue_t queue;
+    static NSUInteger next;
+    static BOOL started;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        queue = dispatch_queue_create("org.unixnu.location", DISPATCH_QUEUE_SERIAL);
+        simulation = [NSClassFromString(@"CLSimulationManager") new];
+    });
+    if (!simulation) return @{@"error": @"CoreLocation has no simulation"};
+    // Off in a new system, whose setup nobody went through. Each application still asks for its permission.
+    if (points.count && !CLLocationManager.locationServicesEnabled)
+        ((void (*)(id, SEL, BOOL))objc_msgSend)(CLLocationManager.class, sel_registerName("setLocationServicesEnabled:"), YES);
+    dispatch_sync(queue, ^{
+        if (timer) dispatch_source_cancel(timer);
+        timer = nil;
+        next = 0;
+        if (!points.count) {
+            tell(simulation, "stopLocationSimulation");
+            tell(simulation, "clearSimulatedLocations");
+            tell(simulation, "flush");
+            started = NO;
+            return;
+        }
+        timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, queue);
+        dispatch_source_set_timer(timer, DISPATCH_TIME_NOW, NSEC_PER_SEC, NSEC_PER_SEC / 20);
+        dispatch_source_set_event_handler(timer, ^{
+            @autoreleasepool {
+                NSArray<NSNumber *> *p = points[MIN(next, points.count - 1)];
+                const BOOL there = !repeat && next >= points.count - 1;
+                CLLocation *location = [[CLLocation alloc] initWithCoordinate:CLLocationCoordinate2DMake(p[0].doubleValue, p[1].doubleValue)
+                    altitude:p[2].doubleValue horizontalAccuracy:5 verticalAccuracy:5 course:p[3].doubleValue courseAccuracy:p[3].doubleValue < 0 ? -1 : 5
+                    speed:there ? 0 : p[4].doubleValue speedAccuracy:0.5 timestamp:NSDate.date];
+                tell(simulation, "clearSimulatedLocations");
+                ((void (*)(id, SEL, id))objc_msgSend)(simulation, sel_registerName("appendSimulatedLocation:"), location);
+                tell(simulation, "flush");
+                if (!started) tell(simulation, "startLocationSimulation");
+                started = YES;
+                next++;
+                if (repeat && next >= points.count) next = 1;
+            }
+        });
+        dispatch_resume(timer);
+    });
+    return @{@"ok": @YES, @"services": @(CLLocationManager.locationServicesEnabled)};
 }
 static NSDictionary *serve(NSDictionary *request) {
     NSString *op = request[@"op"], *path = request[@"path"];
@@ -247,6 +302,7 @@ static NSDictionary *serve(NSDictionary *request) {
         return ((BOOL (*)(id, SEL, id))objc_msgSend)(workspace(), sel_registerName("registerApplicationDictionary:"), application) ? @{@"ok": @YES}
             : @{@"error": @"LaunchServices did not take it"};
     }
+    if ([op isEqual:@"location"]) return locate(request[@"points"], [request[@"repeat"] boolValue]);
     if ([op isEqual:@"terminate"]) {
         // The mobile user's processes of this name, before their files are replaced.
         int query[] = {CTL_KERN, KERN_PROC, KERN_PROC_UID, (int)getuid()}, ended = 0;
