@@ -15,6 +15,8 @@ What QEMU replaces:
 
 What QEMU does not cover: the stock bootloader, the board firmware, UFS, the panel, and the drivers of a tablet's own GPU, touch controller, pen and cameras.
 
+What is done, what is not and what comes next is in [PROGRESS.md](PROGRESS.md) (in Chinese).
+
 ## Files
 
 | File | Contents |
