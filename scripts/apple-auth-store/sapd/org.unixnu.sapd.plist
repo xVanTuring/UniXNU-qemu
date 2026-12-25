@@ -1,0 +1,43 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>EnablePressuredExit</key>
+	<false/>
+	<key>JetsamProperties</key>
+	<dict>
+		<key>ActiveSoftMemoryLimit</key>
+		<integer>224</integer>
+		<key>InactiveHardMemoryLimit</key>
+		<integer>160</integer>
+		<key>JetsamMemoryLimit</key>
+		<integer>224</integer>
+		<key>JetsamPriority</key>
+		<integer>100</integer>
+	</dict>
+	<key>KeepAlive</key>
+	<true/>
+	<key>Label</key>
+	<string>org.unixnu.sapd</string>
+	<key>ProcessType</key>
+	<string>Adaptive</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/usr/libexec/unixnu-sapd</string>
+		<string>--lib-dir</string>
+		<string>/private/var/db/unixnu-auth/fp-engines</string>
+		<string>--fallback-lib-dir</string>
+		<string>/usr/libexec/unixnu-fp-engines</string>
+		<string>--state-dir</string>
+		<string>/private/var/db/unixnu-auth/adi</string>
+		<string>--port</string>
+		<string>8099</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>ThrottleInterval</key>
+	<integer>5</integer>
+	<key>UserName</key>
+	<string>root</string>
+</dict>
+</plist>

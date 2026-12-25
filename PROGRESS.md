@@ -33,26 +33,23 @@
 ### 需要 Apple 认可这台设备的功能
 
 真实的 iPad 出厂时带有 Apple 登记过的身份：序列号、芯片编号，以及写在芯片里、读不出来的密钥。Apple 的服务器用它判断对方是不是真设备。
-虚拟的 iPad 没有这种身份。要通过，只能冒用一台真实设备的身份，本项目不做。
+虚拟的 iPad 没有这种身份。本项目已接入上游 [UniXNU/AppleAuthStore](https://github.com/UniXNU/AppleAuthStore)（移植到 iPadOS 17.7.11 / arm64 / 4 KiB 页）来补齐这一层：内核按白名单向 49 个系统进程注入兼容库（`zzyh`/`zzyi`），用户态跑本地 Anisette 守护进程（`unixnu-anisetted`，`127.0.0.1:6969`）与 Mescal/Absinthe 签名守护进程（`unixnu-sapd`，Unicorn 运行 Apple 的 AOSKit / Apple Music FairPlay 库，`127.0.0.1:8099`）。文件通过 `/private/var/ngpu/usrlib`、`libexec` 的 union 挂载进入只读系统目录，守护进程顶替 `misd`、`studentd` 两个未使用的 launchd 任务，CDHash 加进 owner trust cache。
 
 | 功能 | 现在的表现 | 依据 | 替代办法 |
 | --- | --- | --- | --- |
-| App Store 的内容 | 能打开，显示 “Cannot Connect” | 实测，见下 | 用 `scripts/install-app.py` 安装自己编译的应用 |
-| 天气数据 | “Weather Unavailable” | 实测，和 App Store 卡在同一步 | 在 Safari 里看天气网站 |
-| 登录 Apple ID、iCloud、信息、FaceTime、推送通知 | 没有测试 | 推断：也要验证设备，预计同样不通过 | 不依赖账号的功能不受影响 |
-| 运行从 App Store 下载的应用 | 安装工具会拒绝 | 应用是加密的，免费的也一样，只有 Apple 授权的设备能解开；本项目不去除加密 | 自己的项目，或有源代码的开源应用 |
-| Apple Music、Apple TV 等受版权保护的内容 | 没有测试 | 推断：依赖同一套保护 | 没有保护的音乐和视频 |
+| App Store 内容 | 能打开，显示完整的 Today、榜单和 Get 按钮 | 实测，见下 | — |
+| 下载、安装商店的应用 | 没有验证（预计需要登录 Apple ID，并涉及 FairPlay 解密） | 未测试 | 用 `scripts/install-app.py` 安装自己编译的应用 |
+| 天气数据 | 没有重新测试 | 推断和 App Store 走同一套 Mescal 签名，接入后应可用 | 在 Safari 里看天气网站 |
+| 登录 Apple ID、iCloud、信息、FaceTime、推送通知 | 设置里登录能走到输入密码（GSA `fetchAuthMode` 返回 200），实际登录没有验证；创建新 Apple Account 被 Apple 服务端拒绝（“This Mac has been used to create too many new Apple Accounts”） | 实测，见下 | 用已有的 Apple ID；iCloud 等未测 |
+| 运行从 App Store 下载的应用 | 没有验证 | 应用是加密的，解密流程（`fpdec` / kernel pager）尚未接入 | 自己的项目，或有源代码的开源应用 |
+| Apple Music、Apple TV 等受版权保护的内容 | 没有测试 | — | 没有保护的音乐和视频 |
 
 App Store 实测的过程：
 
-1. App Store 先请求访问令牌，请求要由系统的 FairPlay 服务签名。原来缺少 Apple 的内核扩展，服务没有运行，签名失败（`Mescal Failed`）。
-2. 现在内核里原样加载了 Apple 的扩展，服务能正常运行，不再报签名失败。
-3. 服务接着向 `fpinit.itunes.apple.com/v1/signSapSetup` 登记设备，服务器返回 500；令牌服务器返回 401，原因是 `verificationFailure`。
-
-所以网络和系统都没有问题，停在服务器对设备的验证上。服务器没有说明具体是哪一项不符合，“身份不被认可”是根据这个过程得出的判断。
-
-UniXNU 的 `scripts/apple-auth-compat`（针对 iOS 26/27）走的是另一条路：模拟设备身份来登录，并去掉商店应用的加密。前者可能导致账号被封，后者
-绕过版权保护，所以没有移植。
+1. 注入兼容库后，`akd`、`accountsd`、`appstored`、`AppStore` 等进程的 Anisette 请求走到本地 `unixnu-anisetted`（`/health` 显示 `provisioned`、`store_provisioned`、`gsa_hits`/`store_hits` 增长）。
+2. 兼容库补上 iPadOS 17 的 `AMSMescalFairPlay initWithMescalType:error:` hook 后，Mescal 签名请求走到 `unixnu-sapd`（`/health` 显示 `engine_loaded`、`sap_ready`、`signed`/`handshakes` 增长）。
+3. 打开 App Store，走完首次欢迎页和个人化广告选择后，Today 页面正常加载内容（截图见运行记录），榜单中的 Get 按钮可见。
+4. 设置里的登录和创建账号走 AuthKit 的 GSA 服务器页面。iOS 17 的 AuthKit 请求需要 Absinthe（NAC）签名头 `X-MMe-Nas-E`，补上后 `GsService2/fetchAuthMode` 从 433/434 变为 200、`/appleid/account` 从 503 变为 200；创建账号仍被 Apple 以设备创号过多拒绝。
 
 ### 没有对应硬件的功能
 

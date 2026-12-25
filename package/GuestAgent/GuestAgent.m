@@ -30,6 +30,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #include <xpc/xpc.h>
 
@@ -141,6 +142,63 @@ static NSDictionary *serve(NSDictionary *request) {
         return @{@"ok": @YES};
     }
     if ([op isEqual:@"remove"]) return [files removeItemAtPath:path error:&error] ? @{@"ok": @YES} : @{@"error": error.description};
+    if ([op isEqual:@"history"]) {
+        // Unified log entries already written (OSLogStore), the ones of the last seconds whose process, subsystem or text contains match.
+        dlopen("/System/Library/Frameworks/OSLog.framework/OSLog", RTLD_NOW);
+        Class storeClass = NSClassFromString(@"OSLogStore");
+        id store = storeClass ? ((id (*)(id, SEL, NSError **))objc_msgSend)(storeClass, sel_registerName("localStoreAndReturnError:"), &error) : nil;
+        if (!store) return @{@"error": error.description ?: @"no OSLogStore"};
+        const double seconds = request[@"seconds"] ? [request[@"seconds"] doubleValue] : 60.0;
+        NSDate *since = [NSDate dateWithTimeIntervalSinceNow:-seconds];
+        id position = ((id (*)(id, SEL, id))objc_msgSend)(store, sel_registerName("positionWithDate:"), since);
+        id entries = ((id (*)(id, SEL, unsigned long long, id, id, NSError **))objc_msgSend)(store,
+            sel_registerName("entriesEnumeratorWithOptions:position:predicate:error:"), 0, position, nil, &error);
+        if (!entries) return @{@"error": error.description ?: @"no entries"};
+        NSMutableArray *rows = [NSMutableArray array];
+        NSEnumerator *list = ((id (*)(id, SEL))objc_msgSend)(entries, sel_registerName("objectEnumerator"));
+        for (id entry in list) {
+            NSString *process = call(entry, "process") ?: @"", *subsystem = call(entry, "subsystem") ?: @"", *text = call(entry, "composedMessage") ?: @"";
+            NSString *match = request[@"match"] ?: @"";
+            if (match.length && ![process containsString:match] && ![subsystem containsString:match] && ![text containsString:match]) continue;
+            NSDate *when = call(entry, "date");
+            if (when && [when compare:since] == NSOrderedAscending) continue;
+            if (rows.count >= 2000) break;
+            [rows addObject:@{@"log": text, @"process": process, @"subsystem": subsystem, @"category": call(entry, "category") ?: @"",
+                              @"pid": @(((int (*)(id, SEL))objc_msgSend)(entry, sel_registerName("processIdentifier"))),
+                              @"type": @(((unsigned long long (*)(id, SEL))objc_msgSend)(entry, sel_registerName("logType")))}];
+        }
+        return @{@"entries": rows};
+    }
+    if ([op isEqual:@"exec"]) {
+        // Run a program as this user and give its exit status and output.
+        NSArray *given = request[@"args"] ?: @[];
+        NSMutableArray *arguments = [NSMutableArray arrayWithObject:path];
+        [arguments addObjectsFromArray:given];
+        char **argv = calloc(arguments.count + 1, sizeof(char *));
+        for (NSUInteger i = 0; i < arguments.count; i++) argv[i] = strdup([arguments[i] UTF8String]);
+        int output[2];
+        if (pipe(output)) return @{@"error": @(strerror(errno))};
+        fcntl(output[1], F_SETFD, FD_CLOEXEC);
+        posix_spawn_file_actions_t actions;
+        posix_spawn_file_actions_init(&actions);
+        posix_spawn_file_actions_adddup2(&actions, output[1], 1);
+        posix_spawn_file_actions_adddup2(&actions, output[1], 2);
+        posix_spawn_file_actions_addclose(&actions, output[0]);
+        pid_t child = 0;
+        int spawned = posix_spawn(&child, path.fileSystemRepresentation, &actions, NULL, argv, environ);
+        posix_spawn_file_actions_destroy(&actions);
+        close(output[1]);
+        if (spawned) { close(output[0]); return @{@"error": @(strerror(spawned))}; }
+        NSMutableData *data = [NSMutableData data];
+        char buffer[4096];
+        ssize_t got;
+        while ((got = read(output[0], buffer, sizeof buffer)) > 0) [data appendBytes:buffer length:got];
+        close(output[0]);
+        int status = 0;
+        waitpid(child, &status, 0);
+        return @{@"status": @(WIFEXITED(status) ? WEXITSTATUS(status) : -WTERMSIG(status)),
+                 @"output": [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] ?: @""};
+    }
     if ([op isEqual:@"apps"]) {
         NSMutableArray *names = [NSMutableArray array];
         for (id app in call(workspace(), "allInstalledApplications")) {

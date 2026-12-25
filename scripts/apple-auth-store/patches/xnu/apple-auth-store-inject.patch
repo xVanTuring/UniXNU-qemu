@@ -1,0 +1,398 @@
+Inject /usr/lib/libunixnu_apple_auth_store.dylib into allowlisted Apple platform
+binaries on iOS/iPadOS (!XNU_TARGET_OS_OSX) without affecting macOS rules.
+
+Boot-args (!XNU_TARGET_OS_OSX):
+  - ios-auth-compat=1 (default; 0 disables): Activation, AuthKit, iCloud, APNs daemons
+  - ios-store-compat=1 (default; 0 disables): App Store, AMS, Installd, Passd, NE, Passwords
+
+exec_extract_strings safely merges DYLD_INSERT_LIBRARIES (colon-append) only when
+the executable matches an enabled allowlist rule and the target dylib exists as a
+regular file. __mac_syscall('AMFI', 90) grants dyld insertion policy bits (0xbfULL)
+only when csblob_get_platform_binary(blob) is true and csblob_get_identity(blob)
+matches an enabled rule's exact code-signing identity.
+
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -6898,5 +6898,217 @@ exec_extract_strings(struct image_params *imgp)
+ 	}
+ 
++	/*
++	 * Controlled compatibility dylib injection for signed Apple platform binaries
++	 * that require software fallbacks on boards without Apple SEP hardware.
++	 */
++	{
++#if XNU_TARGET_OS_OSX
++		static const char kMusicArg[] __attribute__((section("__DATA_CONST,__const"))) = "music-bridge";
++		static const char kMusicPath[] __attribute__((section("__DATA_CONST,__const"))) =
++		    "/System/Applications/Music.app/Contents/MacOS/Music";
++		static const char kMusicLib[] __attribute__((section("__DATA_CONST,__const"))) =
++		    "/usr/lib/libunixnu_music_bridge.dylib";
++		static const char kIdsArg[] __attribute__((section("__DATA_CONST,__const"))) = "ids-compat";
++		static const char kIdsPath[] __attribute__((section("__DATA_CONST,__const"))) =
++		    "/System/Library/PrivateFrameworks/IDS.framework/identityservicesd.app/Contents/MacOS/identityservicesd";
++		static const char kIdsLib[] __attribute__((section("__DATA_CONST,__const"))) =
++		    "/usr/lib/libunixnu_ids_compat.dylib";
++		static const char kAirdropArg[] __attribute__((section("__DATA_CONST,__const"))) = "airdrop-compat";
++		static const char kAirdropPath[] __attribute__((section("__DATA_CONST,__const"))) =
++		    "/usr/libexec/rapportd";
++		static const char kAirdropLib[] __attribute__((section("__DATA_CONST,__const"))) =
++		    "/usr/lib/libunixnu_airdrop_compat.dylib";
++		static const struct {
++			const char *arg;
++			const char *path;
++			const char *lib;
++		} kCompatRules[] = {
++			{ kMusicArg, kMusicPath, kMusicLib },
++			{ kIdsArg, kIdsPath, kIdsLib },
++			{ kAirdropArg, kAirdropPath, kAirdropLib },
++		};
++		static int compat_enabled[3] = { -1, -1, -1 };
++		const char *exec_path = imgp->ip_strings + strlen(EXECUTABLE_KEY);
++		const char *want_lib = NULL;
++		for (size_t i = 0; i < sizeof(kCompatRules) / sizeof(kCompatRules[0]); i++) {
++			if (strcmp(exec_path, kCompatRules[i].path) != 0) {
++				continue;
++			}
++			int enabled = __atomic_load_n(&compat_enabled[i], __ATOMIC_RELAXED);
++			if (enabled < 0) {
++				int v = 1;
++				PE_parse_boot_argn(kCompatRules[i].arg, &v, sizeof(v));
++				enabled = (v != 0) ? 1 : 0;
++				__atomic_store_n(&compat_enabled[i], enabled, __ATOMIC_RELAXED);
++			}
++			if (enabled != 0) {
++				want_lib = kCompatRules[i].lib;
++			}
++			break;
++		}
++#else /* !XNU_TARGET_OS_OSX */
++		static const char kIosAuthArg[] __attribute__((section("__DATA_CONST,__const"))) = "ios-auth-compat";
++		static const char kIosStoreArg[] __attribute__((section("__DATA_CONST,__const"))) = "ios-store-compat";
++		static const char kIosCompatLib[] __attribute__((section("__DATA_CONST,__const"))) =
++		    "/usr/lib/libunixnu_apple_auth_store.dylib";
++		static const char *const kIosAuthNames[] = {
++			"mobileactivationd",
++			"akd",
++			"accountsd",
++			"appleaccountd",
++			"Preferences",
++			"Family",
++			"Setup",
++			"PurpleBuddy",
++			"ind",
++			"familycircled",
++			"cdpd",
++			"cloudd",
++			"bird",
++			"cloudphotod",
++			"photolibraryd",
++			"dataaccessd",
++			"calaccessd",
++			"com.apple.sbd",
++			"ProtectedCloudKeySyncing",
++			"ckdiscretionaryd",
++			"fileproviderd",
++			"identityservicesd",
++			"apsd",
++		};
++		static const char *const kIosStoreNames[] = {
++			"AppStore",
++			"appstored",
++			"itunesstored",
++			"amsaccountsd",
++			"amsengagementd",
++			"storekitd",
++			"jetpackassetd",
++			"itunescloudd",
++			"MobileStore",
++			"Music",
++			"Podcasts",
++			"Weather",
++			"weatherd",
++			"WeatherWidget",
++			"Stocks",
++			"StocksWidget",
++			"installd",
++			"installcoordinationd",
++			"amsondevicestoraged",
++			"adprivacyd",
++			"promotedcontentd",
++			"absd",
++			"passd",
++			"nehelper",
++			"Passwords",
++		};
++		static int ios_auth_enabled = -1;
++		static int ios_store_enabled = -1;
++		const char *exec_path = imgp->ip_strings + strlen(EXECUTABLE_KEY);
++		const char *base = strrchr(exec_path, '/');
++		base = base != NULL ? base + 1 : exec_path;
++		const char *want_lib = NULL;
++
++		for (size_t i = 0; i < sizeof(kIosAuthNames) / sizeof(kIosAuthNames[0]); i++) {
++			if (strcmp(base, kIosAuthNames[i]) != 0) {
++				continue;
++			}
++			int enabled = __atomic_load_n(&ios_auth_enabled, __ATOMIC_RELAXED);
++			if (enabled < 0) {
++				int v = 1;
++				PE_parse_boot_argn(kIosAuthArg, &v, sizeof(v));
++				enabled = (v != 0) ? 1 : 0;
++				__atomic_store_n(&ios_auth_enabled, enabled, __ATOMIC_RELAXED);
++			}
++			if (enabled != 0) {
++				want_lib = kIosCompatLib;
++			}
++			break;
++		}
++		if (want_lib == NULL) {
++			for (size_t i = 0; i < sizeof(kIosStoreNames) / sizeof(kIosStoreNames[0]); i++) {
++				if (strcmp(base, kIosStoreNames[i]) != 0) {
++					continue;
++				}
++				int enabled = __atomic_load_n(&ios_store_enabled, __ATOMIC_RELAXED);
++				if (enabled < 0) {
++					int v = 1;
++					PE_parse_boot_argn(kIosStoreArg, &v, sizeof(v));
++					enabled = (v != 0) ? 1 : 0;
++					__atomic_store_n(&ios_store_enabled, enabled, __ATOMIC_RELAXED);
++				}
++				if (enabled != 0) {
++					want_lib = kIosCompatLib;
++				}
++				break;
++			}
++		}
++#endif /* XNU_TARGET_OS_OSX */
++		if (want_lib != NULL &&
++		    !((imgp->ip_vattr->va_mode | imgp->ip_origvattr->va_mode) & (VSUID | VSGID))) {
++			vnode_t dvp = NULLVP;
++			bool is_reg = false;
++			if (vnode_lookup(want_lib, 0, &dvp, imgp->ip_vfs_context) == 0) {
++				is_reg = vnode_isreg(dvp);
++				vnode_put(dvp);
++			}
++			if (is_reg) {
++				static const char prefix[] = "DYLD_INSERT_LIBRARIES=";
++				const size_t key_len = sizeof(prefix) - 1;
++				const size_t lib_len = strlen(want_lib);
++				bool already_present = false;
++				for (const char *cur = imgp->ip_endargv; cur < imgp->ip_strendp;) {
++					size_t slen = strlen(cur);
++					if (strncmp(cur, prefix, key_len) == 0 &&
++					    strstr(cur + key_len, want_lib) != NULL) {
++						already_present = true;
++						break;
++					}
++					cur += slen + 1;
++				}
++				if (!already_present) {
++					const size_t capacity = (size_t)(imgp->ip_strendp - imgp->ip_endargv) +
++					    sizeof(prefix) + lib_len + 2;
++					char *value = kalloc_data(capacity, Z_WAITOK);
++					if (value == NULL) {
++						error = ENOMEM;
++						goto bad;
++					}
++					memcpy(value, prefix, sizeof(prefix));
++					char *entry = imgp->ip_endargv;
++					while (entry < imgp->ip_strendp) {
++						const size_t size = strlen(entry) + 1;
++						if (strncmp(entry, prefix, key_len) != 0) {
++							entry += size;
++							continue;
++						}
++						if (value[key_len] != '\0' && entry[key_len] != '\0') {
++							strlcat(value, ":", capacity);
++						}
++						strlcat(value, entry + key_len, capacity);
++						memmove(entry, entry + size, (size_t)(imgp->ip_strendp - entry) - size);
++						imgp->ip_strendp -= size;
++						imgp->ip_strspace += size;
++						imgp->ip_argspace += size + new_ptr_size;
++						imgp->ip_envc--;
++					}
++					if (value[key_len] != '\0') {
++						strlcat(value, ":", capacity);
++					}
++					strlcat(value, want_lib, capacity);
++					error = exec_add_user_string(imgp, CAST_USER_ADDR_T(value), UIO_SYSSPACE, TRUE);
++					kfree_data(value, capacity);
++					if (error) {
++						goto bad;
++					}
++					if (imgp->ip_argspace < new_ptr_size) {
++						error = E2BIG;
++						goto bad;
++					}
++					imgp->ip_argspace -= new_ptr_size;
++					imgp->ip_envc++;
++				}
++			}
++		}
++	}
++
+ 	/* Save space for envv[] NULL terminator */
+ 	if (imgp->ip_argspace < new_ptr_size) {
+ 		error = E2BIG;
+diff --git a/security/mac_base.c b/security/mac_base.c
+--- a/security/mac_base.c
++++ b/security/mac_base.c
+@@ -106,6 +106,8 @@
+ #endif
+ 
+ #include <libkern/section_keywords.h>
++#include <sys/codesign.h>
++#include <pexpert/pexpert.h>
+ 
+ /*
+  * define MB_DEBUG to display run-time debugging information
+@@ -1614,5 +1616,154 @@ __mac_syscall(proc_t p, struct __mac_syscall_args *uap, int *retv __unused)
+ 	}
+ 
+ done:
++	if (error == 0 && uap->call == 90 && strcmp(target, "AMFI") == 0 && p != NULL) {
++#if XNU_TARGET_OS_OSX
++		static const char kMusicArg[] __attribute__((section("__DATA_CONST,__const"))) = "music-bridge";
++		static const char kMusicId[] __attribute__((section("__DATA_CONST,__const"))) = "com.apple.Music";
++		static const char kIdsArg[] __attribute__((section("__DATA_CONST,__const"))) = "ids-compat";
++		static const char kIdsId[] __attribute__((section("__DATA_CONST,__const"))) = "com.apple.identityservicesd";
++		static const char kAirdropArg[] __attribute__((section("__DATA_CONST,__const"))) = "airdrop-compat";
++		static const char kAirdropId[] __attribute__((section("__DATA_CONST,__const"))) = "com.apple.rapportd";
++		static const struct {
++			const char *arg;
++			const char *csid;
++		} kAmfiRules[] = {
++			{ kMusicArg, kMusicId },
++			{ kIdsArg, kIdsId },
++			{ kAirdropArg, kAirdropId },
++		};
++		static int amfi_enabled[3] = { -1, -1, -1 };
++		struct cs_blob *blob = csproc_get_blob(p);
++		const char *csid = blob != NULL ? csblob_get_identity(blob) : NULL;
++		if (blob != NULL && csblob_get_platform_binary(blob) && csid != NULL) {
++			bool allow = false;
++			for (size_t i = 0; i < sizeof(kAmfiRules) / sizeof(kAmfiRules[0]); i++) {
++				if (strcmp(csid, kAmfiRules[i].csid) != 0) {
++					continue;
++				}
++				int enabled = __atomic_load_n(&amfi_enabled[i], __ATOMIC_RELAXED);
++				if (enabled < 0) {
++					int v = 1;
++					PE_parse_boot_argn(kAmfiRules[i].arg, &v, sizeof(v));
++					enabled = (v != 0) ? 1 : 0;
++					__atomic_store_n(&amfi_enabled[i], enabled, __ATOMIC_RELAXED);
++				}
++				allow = (enabled != 0);
++				break;
++			}
++#else /* !XNU_TARGET_OS_OSX */
++		static const char kIosAuthArg[] __attribute__((section("__DATA_CONST,__const"))) = "ios-auth-compat";
++		static const char kIosStoreArg[] __attribute__((section("__DATA_CONST,__const"))) = "ios-store-compat";
++		static const char *const kIosAuthCsids[] = {
++			"com.apple.mobileactivationd",
++			"com.apple.akd",
++			"com.apple.accountsd",
++			"com.apple.appleaccountd",
++			"com.apple.Preferences",
++			"com.apple.Family",
++			"com.apple.Setup",
++			"com.apple.purplebuddy",
++			"com.apple.ind",
++			"com.apple.familycircled",
++			"com.apple.cdpd",
++			"com.apple.cloudd",
++			"com.apple.bird",
++			"com.apple.cloudphotod",
++			"com.apple.photolibraryd",
++			"com.apple.dataaccessd",
++			"com.apple.calaccessd",
++			"com.apple.sbd",
++			"com.apple.ProtectedCloudKeySyncing",
++			"com.apple.ckdiscretionaryd",
++			"com.apple.fileproviderd",
++			"com.apple.identityservicesd",
++			"com.apple.apsd",
++		};
++		static const char *const kIosStoreCsids[] = {
++			"com.apple.AppStore",
++			"com.apple.appstored",
++			"com.apple.itunesstored",
++			"com.apple.amsaccountsd",
++			"com.apple.amsengagementd",
++			"com.apple.storekitd",
++			"com.apple.jetpackassetd",
++			"com.apple.itunescloudd",
++			"com.apple.MobileStore",
++			"com.apple.Music",
++			"com.apple.podcasts",
++			"com.apple.weather",
++			"com.apple.weatherd",
++			"com.apple.weather.widget",
++			"com.apple.stocks",
++			"com.apple.stocks.widget",
++			"com.apple.installd",
++			"com.apple.installcoordinationd",
++			"com.apple.amsondevicestoraged",
++			"com.apple.adprivacyd",
++			"com.apple.promotedcontentd",
++			"com.apple.absd",
++			"com.apple.passd",
++			"com.apple.nehelper",
++			"com.apple.Passwords",
++		};
++		static int ios_auth_amfi = -1;
++		static int ios_store_amfi = -1;
++		struct cs_blob *blob = csproc_get_blob(p);
++		const char *csid = blob != NULL ? csblob_get_identity(blob) : NULL;
++		if (blob != NULL && csblob_get_platform_binary(blob) && csid != NULL) {
++			bool allow = false;
++			for (size_t i = 0; i < sizeof(kIosAuthCsids) / sizeof(kIosAuthCsids[0]); i++) {
++				if (strcmp(csid, kIosAuthCsids[i]) != 0) {
++					continue;
++				}
++				int enabled = __atomic_load_n(&ios_auth_amfi, __ATOMIC_RELAXED);
++				if (enabled < 0) {
++					int v = 1;
++					PE_parse_boot_argn(kIosAuthArg, &v, sizeof(v));
++					enabled = (v != 0) ? 1 : 0;
++					__atomic_store_n(&ios_auth_amfi, enabled, __ATOMIC_RELAXED);
++				}
++				allow = (enabled != 0);
++				break;
++			}
++			if (!allow) {
++				for (size_t i = 0; i < sizeof(kIosStoreCsids) / sizeof(kIosStoreCsids[0]); i++) {
++					if (strcmp(csid, kIosStoreCsids[i]) != 0) {
++						continue;
++					}
++					int enabled = __atomic_load_n(&ios_store_amfi, __ATOMIC_RELAXED);
++					if (enabled < 0) {
++						int v = 1;
++						PE_parse_boot_argn(kIosStoreArg, &v, sizeof(v));
++						enabled = (v != 0) ? 1 : 0;
++						__atomic_store_n(&ios_store_amfi, enabled, __ATOMIC_RELAXED);
++					}
++					allow = (enabled != 0);
++					break;
++				}
++			}
++#endif /* XNU_TARGET_OS_OSX */
++			if (allow) {
++				struct {
++					uint64_t in_flags;
++					user_addr_t out_ptr;
++				} req = {0};
++				uint64_t flags = 0;
++				if (copyin(uap->arg, &req, sizeof(req)) == 0 &&
++				    req.out_ptr != USER_ADDR_NULL &&
++				    copyin(req.out_ptr, &flags, sizeof(flags)) == 0) {
++					flags |= 0xbfULL;
++					(void)copyout(&flags, req.out_ptr, sizeof(flags));
++				}
++			}
++		}
++	}
+ 	return error;
+ }

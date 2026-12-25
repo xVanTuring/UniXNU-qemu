@@ -13,7 +13,9 @@
   guest-agent.py crashes [PROCESS]                                   crash reports, the crashed thread's frames
   guest-agent.py apps | open BUNDLE_ID | record BUNDLE_ID | refresh  LaunchServices; refresh: look through /Applications again
   guest-agent.py register APPLICATION [ENTITLEMENTS] | unregister APPLICATION   one application there; the entitlements, by bundle identifier, as JSON
-  guest-agent.py terminate NAME                                      the mobile user's processes of that name"""
+  guest-agent.py terminate NAME                                      the mobile user's processes of that name
+  guest-agent.py history [--seconds N] [--match TEXT]               unified log entries already written (OSLogStore)
+  guest-agent.py exec PATH [ARG...]                                  run a program as mobile; prints its output and exit status"""
 import argparse
 import base64
 import json
@@ -32,7 +34,7 @@ parser.add_argument('--run', type=Path)
 parser.add_argument('--match', default='')
 parser.add_argument('--seconds', type=float, default=20)
 parser.add_argument('--debug', action='store_true', help='log: the messages of level Info and Debug too (the first log of a boot decides)')
-parser.add_argument('op', choices=('log', 'ls', 'get', 'put', 'push', 'remove', 'volume', 'database', 'extensions', 'signal', 'preference', 'services', 'gestalt', 'encoders', 'crashes', 'apps', 'open', 'record', 'refresh', 'register', 'unregister', 'terminate'))
+parser.add_argument('op', choices=('log', 'history', 'exec', 'ls', 'get', 'put', 'push', 'remove', 'volume', 'database', 'extensions', 'signal', 'preference', 'services', 'gestalt', 'encoders', 'crashes', 'apps', 'open', 'record', 'refresh', 'register', 'unregister', 'terminate'))
 parser.add_argument('arguments', nargs='*')
 args = parser.parse_args()
 run = run_directory(args.run)
@@ -98,6 +100,14 @@ try:
             if 'log' in reply:
                 kind = {1: 'I', 2: 'D', 16: 'E', 17: 'F'}.get(reply['type'], ' ')
                 print(f'{kind} {reply["process"]}[{reply["pid"]}] {reply["subsystem"]}:{reply["category"]} {reply["log"]}', flush=True)
+    elif args.op == 'history':
+        for reply in ask('history', seconds=args.seconds, match=args.match)['entries']:
+            kind = {1: 'I', 2: 'D', 16: 'E', 17: 'F'}.get(reply['type'], ' ')
+            print(f'{kind} {reply["process"]}[{reply["pid"]}] {reply["subsystem"]}:{reply["category"]} {reply["log"]}', flush=True)
+    elif args.op == 'exec':
+        reply = ask('exec', path=given[0], args=given[1:])
+        sys.stdout.write(reply.get('output', ''))
+        print(f'\n[exit {reply.get("status")}]', file=sys.stderr)
     elif args.op == 'ls':
         for name, directory, size, mode, owner, modified in ask('ls', path=given[0])['entries']:
             print(f'{mode:04o} {owner:>4} {size:>10} {time.strftime("%m-%d %H:%M:%S", time.localtime(modified))} {name}{"/" if directory else ""}')

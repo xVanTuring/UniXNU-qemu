@@ -408,6 +408,26 @@ def seed():
                 for path in [target, *target.rglob('*')]:
                     if not path.is_symlink():
                         os.chmod(path, 0o755 if path.is_dir() or os.access(path, os.X_OK) else 0o644)
+            # AppleAuthStore: the injected library shows over /usr/lib (zzyj), the Anisette daemon over /usr/libexec (applications-union=1). launchd starts
+            # only its signed cache's jobs, so the daemons take the place of unused existing ones: /usr/libexec/misd (com.apple.MobileInternetSharing) and
+            # /usr/libexec/studentd (com.apple.studentd, mobile, started at boot, with network access).
+            auth = ROOT / 'build/apple-auth'
+            for source, place in [(auth / 'lib/libunixnu_apple_auth_store.dylib', 'usrlib/libunixnu_apple_auth_store.dylib'),
+                                  (auth / 'libexec/unixnu-anisetted', 'libexec/unixnu-anisetted'),
+                                  (auth / 'libexec/unixnu-anisetted', 'libexec/misd'),
+                                  (auth / 'libexec/unixnu-sapd', 'libexec/studentd')]:
+                target = mount / 'ngpu' / place
+                target.parent.mkdir(parents=True, exist_ok=True)
+                os.chmod(target.parent, 0o755)
+                os.chmod(target.parent.parent, 0o755)
+                shutil.copyfile(source, target)
+                os.chmod(target, 0o755 if os.access(source, os.X_OK) else 0o644)
+            engines = mount / 'ngpu/libexec/unixnu-fp-engines'
+            shutil.copytree(auth / 'libexec/unixnu-fp-engines', engines)
+            for path in [engines, *engines.rglob('*')]:
+                os.chmod(path, 0o755 if path.is_dir() else 0o644)
+            shutil.copyfile(TOOL, mount / 'ngpu/libexec/guesttool')
+            os.chmod(mount / 'ngpu/libexec/guesttool', 0o755)
             place = mount / 'ngpu' / AGENT_PLACE
             place.rename(place.with_name(place.name + '.original'))
             shutil.copyfile(AGENT / 'guestagent', place)
@@ -462,9 +482,32 @@ def seed():
     return output
 
 
+def apple_auth():
+    # The AppleAuthStore compatibility layer (scripts/build-apple-auth-store.py): the injected library and the Anisette daemon show
+    # over /usr/libexec, the daemon's plist over /System/Library/LaunchDaemons as com.apple.bluetoothd (launchd starts only its cache).
+    out = ROOT / 'build/apple-auth'
+    run([sys.executable, ROOT / 'scripts/build-apple-auth-store.py', '--output', out])
+    return json.loads((out / 'report.json').read_text())
+
+
+TOOL = OUT / 'guesttool'
+
+
+def guest_tool():
+    # scripts/guest-agent.py exec: an HTTP GET over TCP, kill by name, list processes, spawn a detached program.
+    OUT.mkdir(parents=True, exist_ok=True)
+    sdk = subprocess.check_output(['xcrun', '--sdk', 'iphoneos', '--show-sdk-path'], text=True).strip()
+    run(['xcrun', 'clang', '-target', 'arm64-apple-ios17.0', '-isysroot', sdk, '-fobjc-arc', '-O1', '-Wall', '-Wextra', '-Werror',
+         '-Wno-unused-parameter', ROOT / 'kits/qemu/GuestTool/GuestTool.m', '-framework', 'Foundation', '-o', TOOL])
+    run(['codesign', '--force', '--sign', '-', '--pagesize', '4096', '--identifier', 'tech.xvanturing.guesttool', TOOL])
+    detail = subprocess.run(['codesign', '--display', '--verbose=4', TOOL], capture_output=True, text=True, check=True).stderr
+    return re.search(r'^CDHash=([a-f0-9]{40})$', detail, re.M)[1]
+
+
 def guest():
     OUT.mkdir(parents=True, exist_ok=True)
-    trust(bundle(), agent(), camera(), camera_plugin(), *applications())
+    auth = apple_auth()
+    trust(bundle(), agent(), camera(), camera_plugin(), *applications(), guest_tool(), *auth['cdhashes'].values())
     seed()
 
 
