@@ -5,6 +5,7 @@
   install-app.py [--run RUN_DIR] [--open] APPLICATION...     a .app, .ipa or .xcarchive; the same one again replaces it
   install-app.py [--run RUN_DIR] --remove BUNDLE_ID...
   install-app.py [--run RUN_DIR] --list
+  install-app.py [--run RUN_DIR] --restore                   after a start with run-qemu.py --data, which does it: what was installed runs again
 
 Build for "Any iOS Device (arm64)", for iPadOS 17 or earlier; signing it with a certificate is not needed. In Xcode a scheme's post-action of
 Build, or on the command line:
@@ -14,7 +15,8 @@ Build, or on the command line:
 
 The copy that is installed is signed anew: the guest's kernel has 4 KiB pages and wants the hashes of such, and it runs only what is in a trust
 cache, to which package/SharedWindow.cpp adds the new hashes. The application keeps the entitlements it has and gets a data container of its
-own. The guest's data is in memory: what is installed is gone when the guest stops. An application from the App Store is encrypted for its
+own. What is installed is gone when the guest stops, unless run-qemu.py --data keeps the guest's data; the trust cache is made anew at every start,
+so the hashes are noted beside that file. An application from the App Store is encrypted for its
 buyer's devices and cannot be installed."""
 import argparse
 import json
@@ -43,9 +45,11 @@ parser.add_argument('--run', type=Path, help='the guest\'s RUN_DIR; default: the
 parser.add_argument('--open', action='store_true', help='open the (last) application afterwards')
 parser.add_argument('--remove', action='store_true')
 parser.add_argument('--list', action='store_true')
+parser.add_argument('--restore', action='store_true')
 parser.add_argument('items', nargs='*')
 args = parser.parse_args()
 run = run_directory(args.run)
+NOTE = run / 'applications.json'                   # with run-qemu.py --data a link to the note beside the data file
 if not (run / 'shared.bin').is_file():
     sys.exit('no guest is running (run-qemu.py --metal --agent)')
 
@@ -148,6 +152,35 @@ def trust(hashes, process):
             sys.exit(f'the guest\'s kernel refused the hashes ({status:#x})')
 
 
+def noted():
+    return json.loads(NOTE.read_text()) if NOTE.exists() else {}
+
+
+def note(name, entry):
+    rows = noted()
+    rows.pop(name, None)
+    if entry:
+        rows[name] = entry
+    NOTE.write_text(json.dumps(rows, indent=1))
+
+
+def restore():
+    """Give the kernel the hashes of what was installed in earlier runs as soon as it takes them, then name to LaunchServices what it does not know."""
+    rows = noted()
+    window = run / 'shared.bin'
+    for _ in range(600):
+        if not window.is_file():
+            return
+        with window.open('rb') as handle:
+            handle.seek(BOX)
+            if handle.read(8) == struct.pack('<Q', MAGIC):
+                break
+        time.sleep(0.1)
+    for row in rows.values():
+        trust([bytes.fromhex(value) for value in row['hashes']], row['executable'])
+    print(f'{len(rows)} applications of earlier runs trusted', flush=True)
+
+
 def installed():
     """Name and bundle identifier of what this put into the guest."""
     rows = {}
@@ -165,6 +198,8 @@ def installed():
 if args.list:
     for name, identifier in installed().items():
         print(f'{identifier}  {name}')
+elif args.restore:
+    restore()
 elif args.remove:
     present = {identifier: name for name, identifier in installed().items()}
     for identifier in args.items:
@@ -172,6 +207,7 @@ elif args.remove:
             sys.exit(f'{identifier} is not installed (--list)')
         agent('unregister', f'/Applications/{present[identifier]}')
         agent('remove', f'{PLACE}/{present[identifier]}')
+        note(present[identifier], None)
         print('removed', identifier)
 else:
     if not args.items:
@@ -200,6 +236,7 @@ else:
             agent('push', copy, f'{PLACE}/{name}')
             (work / 'entitlements.json').write_text(json.dumps(entitlements))
             agent('register', f'/Applications/{name}', work / 'entitlements.json')
+            note(name, dict(identifier=identifier, executable=executable, hashes=[value.hex() for value in hashes], entitlements=entitlements))
             size = sum(p.stat().st_size for p in copy.rglob('*') if p.is_file())
             print(f'installed {identifier}: {name}, {size / 1e6:.1f} MB, {len(hashes)} signed, {time.time() - began:.1f} s')
     if args.open:

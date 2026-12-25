@@ -24,6 +24,7 @@ namespace {
 // In the kernel's page of the window: the state, the microphone's ring and the speaker's.
 constexpr uint64_t kState = 0xb800, kMic = 0xc000, kSpeaker = 0xd000, kMagic = 0x31444e554f535145;     // "EQSOUND1"
 constexpr uint32_t kMicFrames = 2048, kSpeakerFrames = 3072;                // mono; stereo; 48 kHz, 16 bits
+constexpr uint32_t kMicReserve = 960;                                       // 20 ms, for what comes to the microphone in portions
 constexpr uint32_t kRing = NATIVE_IOA2_RING_FRAMES;
 struct State {
     uint64_t magic;            // guest, once both rings are in use
@@ -72,6 +73,7 @@ void follow(void *, wait_result_t) {
     config.endpoint_mask = NATIVE_IOA2_EP_SPEAKER | NATIVE_IOA2_EP_MIC;
     config.out_latency_frames = 1920;                                       // 40 ms: this thread, the Mac's reserve and its output
     config.in_latency_frames = 480;
+    config.in_safety_frames = 960;                                          // 20 ms: CoreAudio read frames that this thread, late on a busy Mac, had not put there yet
     native_qemu_sound_status = native_ioa2_audio_publish_into(&config, &sound);
     if (native_qemu_sound_status) return;
     nameMicrophone();
@@ -87,6 +89,7 @@ void follow(void *, wait_result_t) {
     native_qemu_sound_stage = 3;
     uint32_t outEpoch = 0, inEpoch = 0;
     uint64_t played = 0, recorded = 0;
+    bool heard = false;                                                     // the microphone's reserve is there
     for (;; IOSleep(state->playing || state->recording ? 4 : 40)) {
         const bool playing = __atomic_load_n(&sound.speaker_running, __ATOMIC_ACQUIRE), recording = __atomic_load_n(&sound.mic_running, __ATOMIC_ACQUIRE);
         if (playing) {
@@ -107,13 +110,17 @@ void follow(void *, wait_result_t) {
             native_qemu_sound_frames = written;
         }
         if (recording) {
-            if (inEpoch != sound.input_epoch) {inEpoch = sound.input_epoch; recorded = 0; state->micRead = state->micWritten;}
+            if (inEpoch != sound.input_epoch) {inEpoch = sound.input_epoch; recorded = 0; heard = false; state->micRead = state->micWritten;}
             const uint64_t end = due(sound.mic_anchor_host), written = state->micWritten;
             if (end > recorded + kRing) recorded = end - kRing;
             uint64_t read = state->micRead;
-            if (written > read + kMicFrames) read = written - kMicFrames;
+            if (written - read > kMicFrames - 256) read = written - kMicReserve;                 // too much has gathered
+            if (!heard) heard = written - read >= kMicReserve;
             __asm__ volatile("dmb ish" ::: "memory");
-            for (; recorded < end; recorded++) sound.mic_ring[recorded % kRing] = read < written ? mic[read++ % kMicFrames] : 0;
+            for (; recorded < end; recorded++) {
+                if (read == written) heard = false;
+                sound.mic_ring[recorded % kRing] = heard ? mic[read++ % kMicFrames] : 0;
+            }
             state->micRead = read;
             native_qemu_sound_mic_frames = read;
         }

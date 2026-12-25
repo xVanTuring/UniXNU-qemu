@@ -25,6 +25,7 @@
 #include <unordered_map>
 #include <vector>
 #include "Library.h"
+#include "../WindowHost.h"
 #include "QemuMetalWire.h"
 
 static unsigned char *gWindow;
@@ -1141,7 +1142,6 @@ int main(int argc, char **argv) {
         qm_slot((uint64_t)info.st_size, slot, &offset, &gWindowBytes);
         if (gWindowBytes < QM_HEAP + (64ull << 20)) {note("slot %u of %s is too small", slot, path); return 1;}
         gWindow = (unsigned char *)mmap(nullptr, gWindowBytes, PROT_READ | PROT_WRITE, MAP_SHARED, file, (off_t)offset);
-        close(file);
         if (gWindow == MAP_FAILED) {note("mmap: %s", strerror(errno)); return 1;}
         gDevice = MTLCreateSystemDefaultDevice();
         gHeap = [gDevice newBufferWithBytesNoCopy:gWindow + QM_HEAP length:gWindowBytes - QM_HEAP options:MTLResourceStorageModeShared deallocator:nil];
@@ -1150,6 +1150,8 @@ int main(int argc, char **argv) {
         if (!gDevice || !gHeap || !gUtility) {note("no Metal device or heap buffer over the window"); return 1;}
         note("serving %s at %llu MiB: %llu MiB, %s, heap at GPU address %llx", path, (unsigned long long)(offset >> 20),
              (unsigned long long)(gWindowBytes >> 20), gDevice.name.UTF8String, (unsigned long long)gHeap.gpuAddress);
+        if (!window_wait(file)) return 1;
+        close(file);
         uint64_t answered = load(&control()->reply), lastReport = 0;
         for (unsigned idle = 0;;) {
             const uint64_t request = load(&control()->request);

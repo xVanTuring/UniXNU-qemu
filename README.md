@@ -34,11 +34,12 @@ What is done, what is not and what comes next is in [PROGRESS.md](PROGRESS.md) (
 | `scripts/qemu-input.py` | Taps, swipes, Home, keys, typed text and screenshots in a running `run-qemu.py` guest through its QMP socket (the VirtIO tablet and keyboard) |
 | `package/HidDevices.cpp`, `scripts/qemu-pencil.py`, `scripts/check-pencil.py`, `package/PencilTest` | The Apple Pencil and the hardware keyboard (see [Pencil and keyboard](#pencil-and-keyboard)): two HID devices under the original IOHIDEventDriver, a tool that draws strokes with force, altitude and azimuth, an application that logs what UIKit gives it, and the check that compares the two |
 | `package/Camera`, `scripts/qemu-camera.py`, `package/CameraTest` | The cameras (see [Cameras](#cameras)): the camera extension in the guest, `CameraPlugin.m` which makes its two cameras the iPad's own, the program that supplies the pictures on this Mac, and a test application |
+| `package/Video` | The video encoder (see [Video](#video)): the plug-in for iPadOS's VideoToolbox, the program that encodes on this Mac, and a check of both together (`build-qemu-metal.py check-video`) |
 | `package/VirtioNet.cpp`, `scripts/guest-page.py` | The network card (see [Network](#network)) as en0, and the page that answers on the closed network: what WebKit draws, transfer speed, `/layers`, `/cores` |
 | `scripts/install-app.py` | Installs applications into the running guest (see [Applications from the Mac](#applications-from-the-mac)) |
 | `package/Battery.cpp`, `scripts/qemu-battery.py` | A battery, full and plugged in; the script sets another level (`qemu-battery.py 15 --unplugged`), to try applications with little left |
 | `scripts/qemu_run.py` | How the tools find the running guest, from this repository as well as from the build tree |
-| `package/Sound.cpp`, `scripts/qemu-sound.py` | The speaker and the microphone, of UniXNU's NativeIOA2Audio; the script records what iPadOS plays to a file, and is to play a file to its microphone |
+| `package/Sound.cpp`, `scripts/qemu-sound.py` | The speaker and the microphone, of UniXNU's NativeIOA2Audio; the script records what iPadOS plays to a file, and plays a file to its microphone |
 | `package/DataStore.cpp` | Where the Data volume keeps its changes: a writable VirtIO disk, a file on the Mac, as the store of UniXNU's RamBlock |
 | `package/GuestAgent`, `scripts/guest-agent.py` | A development helper in the guest, reached over the closed network (`--agent`): the system's log, files, preferences, crash reports, applications, device capabilities |
 | `package/QemuRamfbPkg`, `scripts/build-qemu-ramfb-efi.py` | A UEFI driver that `run-qemu.py` loads before DarwinBoot: it switches ramfb to the size of the fw_cfg item `opt/org.unixnu/ramfb-size` and makes it the only mode of every GOP instance, so UniXNU, DarwinBoot and the kernel use it. The firmware's ramfb driver offers 640x480, 800x600 and 1024x768 only |
@@ -227,7 +228,11 @@ python3 out/qemu/tree/scripts/run-qemu.py --os-root --accel hvf --display cocoa 
 
 `package/Camera/Camera.m` is a camera extension (CoreMediaIO) in the guest. mediaserverd would list its cameras as external ones, which Camera ignores, so it gets a table of cameras of its own that names them as the built-in wide-angle cameras, a driver object by the name it looks for, and a plug-in that keeps the two devices known until the extension has reported. The device tree has the hardware model (J120AP), the camera nodes and the interface properties of the original J120 tree: AVFoundation and MobileGestalt answer from them what the device can do.
 
-Camera switches between the two, zooms and saves photos (JPEG) to Photos. Films are recorded without pictures: the guest has no video encoder, as those of iPadOS need the encoder of an iPad's chip.
+Camera switches between the two, zooms and saves photos (JPEG) to Photos. It records films with sound, H.264 at 1920x1080 and 30 frames a second (see [Video](#video)).
+
+### Video
+
+iPadOS's own encoders drive a part of an iPad's chip that is not here. VideoToolbox loads its encoders from a fixed list of files; one of them, `ExampleIPB.videoencoder`, is not in the system, and `package/Video/VideoEncoder.m` is built under that name and shown in `/System/Library/VideoEncoders`. It registers an H.264 and a HEVC encoder that hand each picture through the shared memory to `qemu-video-host`, which encodes it with this Mac's own encoder. Every process that asks VideoToolbox gets it: Camera, AVAssetWriter, AVAssetExportSession.
 
 ## State
 
@@ -262,10 +267,12 @@ Camera switches between the two, zooms and saves photos (JPEG) to Photos. Films 
 | CPUs | four (`--smp`). JavaScript workers on `http://10.0.2.100/cores` compute 2.00, 2.90 and 3.91 times as much on two, three and four CPUs as on one |
 | Safari | works, with WebKit's GPU process on the Mac's GPU: text, images, canvas, WebGL, layers at 59 frames a second |
 | Network (`--net`) | works; 70 MiB/s from the closed network. With `--net user` iPadOS downloads what it wants for itself (voices, dictionaries, Siri), about a gigabyte in the first minutes |
-| Cameras (`--camera`) | Camera and other applications see a back and a front camera, 1920x1080 at 30 frames a second; photos arrive in Photos; recorded films have no pictures |
-| Memory, disk | the kernel manages 4 GiB. The Data volume has 16 GiB; what the system writes goes to a sparse file on the Mac (`package/DataStore.cpp`), which is removed when QEMU stops. `--data FILE` keeps it (experimental): photos, settings and documents are there after a restart, but the applications that are not on the sealed volume are missing from the home screen |
-| Sound | the speaker works: 48 kHz stereo, a test tone came through whole (3.00 s, no break, each channel its own), 40 ms late. `run-qemu.py` plays it on the Mac (`--sound off` does not); that last step has not been listened to yet, the tests recorded it with `scripts/qemu-sound.py`. **The microphone does not work yet**: applications get "Resource not available". iPadOS 17 looks for it on a device called `Codec`; that change is made but not tested |
-| Not there | Bluetooth, motion sensors, location, video encoding, OpenGL ES |
+| Cameras (`--camera`) | Camera and other applications see a back and a front camera, 1920x1080 at 30 frames a second; photos and films arrive in Photos |
+| Memory, disk | the kernel manages 4 GiB. The Data volume has 16 GiB; what the system writes goes to a sparse file on the Mac (`package/DataStore.cpp`), which is removed when QEMU stops. `--data FILE` keeps it: after a restart all 191 applications, the home screen, a film in Photos and the applications of `install-app.py` were there. What the guest has written is safe from its own crash and QEMU's, not from the Mac's until QEMU has ended. A new build of the Data seed starts anew |
+| QEMU's version | tried with 11.1.3 and 11.2.0. The firmware of 11.2 loads the kernel's file into the memory shared with the Mac, so the programs there wait for the guest's kernel (`package/WindowHost.h`) |
+| Sound | the speaker: 48 kHz stereo, a test tone came through whole (3.00 s, no break, each channel its own), 40 ms late. The microphone: a 1000 Hz tone is recorded whole on a Mac with a load of 60; iPadOS's own tuning of an iPad's microphone sets its level. `run-qemu.py` plays the sound on the Mac (`--sound off` does not) and `--microphone mac` gives the guest this Mac's microphone; both are not tried yet, the tests used files (`scripts/qemu-sound.py`) |
+| Video encoding | H.264 and HEVC, by the Mac's encoder. An application's films of 1280x720 (AVAssetWriter, from 4:2:0 and from BGRA, and an export to 960x540) came out with every one of 60 pictures right, at 100 pictures a second or more |
+| Not there | Bluetooth, motion sensors, location, OpenGL ES |
 | Memory shared with the Mac | `--shared-window 512` under HVF: 20 rounds of 4 MiB each way correct, round trip 0.3-1.4 ms (the kernel polls every 1 ms), the kernel reads and writes 8 MiB in 0.31 ms. Sharing all of the guest's memory instead (a file backing for the 6 GiB) stopped the userland at launchd, spinning, while the Mac wrote the file at about 26 MB/s |
 
 ## License

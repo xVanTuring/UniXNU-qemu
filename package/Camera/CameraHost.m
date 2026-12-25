@@ -13,6 +13,7 @@
 #include <stdatomic.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include "../WindowHost.h"
 #include "CameraFeed.h"
 
 @interface Source : NSObject
@@ -177,6 +178,7 @@ int main(int argc, char **argv) {
         }
         uint8_t *window = mmap(NULL, QM_CAMERA_BYTES, PROT_READ | PROT_WRITE, MAP_SHARED, file, (off_t)qm_camera((uint64_t)status.st_size));
         if (window == MAP_FAILED) {perror("mmap"); return 1;}
+        if (!window_wait(file)) return 1;
         static NSMutableArray<Source *> *sources;
         sources = [NSMutableArray array];
         for (unsigned i = 0; i < CAMERA_FEEDS; i++) {

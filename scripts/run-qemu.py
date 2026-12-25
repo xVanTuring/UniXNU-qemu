@@ -60,7 +60,7 @@ parser.add_argument('--metal', action='store_true',
                          'window unless --shared-window says otherwise, and qemu-metal-host serving it (build-qemu-metal.py '
                          'host), with its log in RUN_DIR/metal-host.log. The payload carries the plugin (build-qemu-metal.py guest)')
 parser.add_argument('--metal-clients', default='iconservicesagent,CollectionsPoster,PosterBoard,WidgetRenderer_Default,com.apple.WebKit.GPU,MobileNotes,'
-                                                   'MobileSlideShow,Freeform,mediaserverd,Camera,Photo Booth,CameraTest',
+                                                   'MobileSlideShow,Freeform,mediaserverd,videocodecd,Camera,Photo Booth,CameraTest',
                     help='with --metal, the processes besides the render server that get a device, separated by commas (at most '
                          'twelve at a time): the kernel grants each its connection, which its sandbox would refuse. Core Image '
                          'without Metal crashes the icon service, and Settings waits on it')
@@ -87,9 +87,7 @@ parser.add_argument('--microphone', choices=('off', 'mac'), default='off',
                     help='what the guest\'s microphone hears: nothing, or this Mac\'s, which macOS asks you to allow; scripts/qemu-sound.py '
                          'plays a file to it')
 parser.add_argument('--data', type=Path, metavar='FILE',
-                    help='experimental: keep the Data volume (photos, settings, documents) in FILE from one run to the next. After a restart the '
-                         'applications that are not on the sealed volume (Notes, Clock, those of install-app.py) are missing from the home screen. '
-                         'A new file starts from the '
+                    help='keep the Data volume (applications, photos, settings, documents) in FILE from one run to the next. A new file starts from the '
                          'payload\'s seed, and so does one of another seed with --data-reset. Default: a file of this run, removed at its end')
 parser.add_argument('--data-reset', action='store_true', help='with --data, start again from the seed')
 parser.add_argument('--accel', choices=('tcg', 'hvf'), default='tcg',
@@ -187,15 +185,22 @@ if args.os_root:
         with data_file.open('wb') as handle:
             handle.truncate((16 << 30) + (64 << 20))
         note.write_text(json.dumps(identity))
+    if args.data:
+        # What install-app.py installs, for the next start's trust cache: it writes to this name in the run directory.
+        applications = data_file.with_name(data_file.name + '.applications.json')
+        if data_new:
+            applications.unlink(missing_ok=True)
+        (out / 'applications.json').symlink_to(applications)
     if data_new:
         config = config.replace('args = "', 'args = "data-reset=1 ', 1)
         (esp / 'EFI/UniXNU/unixnu.toml').write_text(config)
 
 
 def data_disk():
-    # A file of this run only need not reach the Mac's disk.
-    return ['-blockdev', json.dumps({'driver': 'raw', 'node-name': 'data', 'cache': {'no-flush': not args.data}, 'discard': 'unmap',
-                                     'file': {'driver': 'file', 'filename': str(data_file), 'cache': {'no-flush': not args.data}, 'discard': 'unmap'}}),
+    # What the guest has written is in the Mac's file cache, which outlives QEMU; clean() sends the file of --data to the disk. Doing that at
+    # each flush of the guest's (F_FULLFSYNC) took up to 50 s on a busy Mac, and the whole guest waited.
+    return ['-blockdev', json.dumps({'driver': 'raw', 'node-name': 'data', 'cache': {'no-flush': True}, 'discard': 'unmap',
+                                     'file': {'driver': 'file', 'filename': str(data_file), 'cache': {'no-flush': True}, 'discard': 'unmap'}}),
             '-device', 'virtio-blk-device,drive=data,serial=owner-data']
 
 
@@ -323,6 +328,9 @@ def clean():
     for host in hosts:
         host.wait(timeout=30)
     shared_ram.unlink(missing_ok=True)
+    if args.data and data_file and data_file.exists():
+        with data_file.open('rb') as handle:
+            os.fsync(handle.fileno())
     if data_file and not args.data:
         data_file.unlink(missing_ok=True)
         data_file.with_name(data_file.name + '.json').unlink(missing_ok=True)
@@ -340,6 +348,7 @@ if args.metal:
     hosts = [subprocess.Popen([str(metal_host), '--window', str(shared_ram), '--slot', str(slot), '--log', str(out / 'metal-host.log')]
                               + (['--verbose'] if args.metal_verbose and slot else []))
              for slot in range(13)]
+    hosts.append(subprocess.Popen([str(metal_host.with_name('qemu-video-host')), '--window', str(shared_ram)], stderr=open(out / 'video-host.log', 'w')))
     if args.camera:
         sources = [part for pair in zip(('--back', '--front'), args.camera.split(',')) for part in pair if pair[1]]
         hosts.append(subprocess.Popen([str(metal_host.with_name('qemu-camera-host')), '--window', str(shared_ram), *sources],
@@ -354,6 +363,9 @@ if environment and args.shared_window:
     if args.microphone == 'mac':
         environment['QEMU_WINDOW_MICROPHONE'] = '1'
 process = subprocess.Popen([str(part) for part in command], stdout=open(out / 'qemu.log', 'w'), stderr=subprocess.STDOUT, env=environment)
+if args.data and not data_new and args.agent and args.shared_window and (out / 'applications.json').exists():
+    hosts.append(subprocess.Popen([sys.executable, str(ROOT / 'scripts/install-app.py'), '--run', str(out), '--restore'],
+                                  stdout=open(out / 'restore.log', 'w'), stderr=subprocess.STDOUT))
 
 
 def png(ppm, target):

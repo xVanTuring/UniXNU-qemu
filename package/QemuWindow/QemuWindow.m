@@ -11,7 +11,7 @@
 // even number is a whole new frame, which a thread of its own takes with the GPU, and takes again if a copy began meanwhile. Nothing is drawn
 // while nothing changes, except twice a second for what is written without the count: the loader, a panic. The view takes no events, so
 // mouse and keys go to QEMU's as before. QEMU_WINDOW_PLAIN=1 leaves the drawing to QEMU, and so does anything this does not know.
-#import <AVFAudio/AVFAudio.h>
+#import <AVFoundation/AVFoundation.h>
 #import <AppKit/AppKit.h>
 #import <AudioToolbox/AudioToolbox.h>
 #import <Metal/Metal.h>
@@ -480,7 +480,7 @@ static struct {
     const int16_t *speaker;
     int16_t *microphone;
     AudioUnit output;
-    AVAudioEngine *input;
+    AVCaptureSession *input;
     uint64_t read;
     bool ready, runs;
     unsigned idle;
@@ -515,27 +515,38 @@ static bool openOutput(void) {
         !AudioUnitSetProperty(sound.output, kAudioUnitProperty_SetRenderCallback, kAudioUnitScope_Input, 0, &callback, sizeof callback) &&
         !AudioUnitInitialize(sound.output);
 }
+// This Mac's microphone in portions of some 10 ms, already as the guest takes them (an AVAudioEngine tap gives 100 ms at a time, more than the
+// ring holds). macOS asks for permission for the program that started QEMU.
+@interface QemuMicrophone : NSObject <AVCaptureAudioDataOutputSampleBufferDelegate>
+@end
+@implementation QemuMicrophone
+- (void)captureOutput:(AVCaptureOutput *)output didOutputSampleBuffer:(CMSampleBufferRef)sample fromConnection:(AVCaptureConnection *)connection {
+    CMBlockBufferRef block = CMSampleBufferGetDataBuffer(sample);
+    int16_t frames[kMicFrames];
+    const size_t bytes = block ? MIN(CMBlockBufferGetDataLength(block), sizeof frames) : 0;
+    if (!bytes || CMBlockBufferCopyDataBytes(block, 0, bytes, frames)) return;
+    uint64_t written = atomic_load(&sound.state->micWritten);
+    for (size_t i = 0; i < bytes / 2; i++) sound.microphone[written++ % kMicFrames] = frames[i];
+    atomic_store_explicit(&sound.state->micWritten, written, memory_order_release);
+}
+@end
 static void openMicrophone(void) {
-    sound.input = [AVAudioEngine new];
-    AVAudioInputNode *node = sound.input.inputNode;
-    AVAudioFormat *from = [node outputFormatForBus:0];
-    AVAudioFormat *mono = [[AVAudioFormat alloc] initWithCommonFormat:AVAudioPCMFormatInt16 sampleRate:48000 channels:1 interleaved:YES];
-    AVAudioConverter *converter = from.sampleRate > 0 ? [[AVAudioConverter alloc] initFromFormat:from toFormat:mono] : nil;
-    if (!converter) return;
-    [node installTapOnBus:0 bufferSize:512 format:from error:nil block:^(AVAudioPCMBuffer *buffer, AVAudioTime *when __unused) {
-        AVAudioPCMBuffer *made = [[AVAudioPCMBuffer alloc] initWithPCMFormat:mono frameCapacity:(AVAudioFrameCount)(buffer.frameLength * 48000 / from.sampleRate) + 64];
-        __block BOOL given = NO;
-        [converter convertToBuffer:made error:nil withInputFromBlock:^AVAudioBuffer *(AVAudioPacketCount packets __unused, AVAudioConverterInputStatus *status) {
-            *status = given ? AVAudioConverterInputStatus_NoDataNow : AVAudioConverterInputStatus_HaveData;
-            if (given) return nil;
-            given = YES;
-            return buffer;
-        }];
-        uint64_t written = atomic_load(&sound.state->micWritten);
-        for (AVAudioFrameCount i = 0; i < made.frameLength; i++) sound.microphone[written++ % kMicFrames] = made.int16ChannelData[0][i];
-        atomic_store_explicit(&sound.state->micWritten, written, memory_order_release);
-    }];
-    [sound.input startAndReturnError:nil];
+    static QemuMicrophone *receiver;
+    receiver = receiver ?: [QemuMicrophone new];
+    AVCaptureDevice *device = [AVCaptureDevice defaultDeviceWithMediaType:AVMediaTypeAudio];
+    AVCaptureDeviceInput *from = device ? [AVCaptureDeviceInput deviceInputWithDevice:device error:nil] : nil;
+    AVCaptureAudioDataOutput *to = [AVCaptureAudioDataOutput new];
+    to.audioSettings = @{AVFormatIDKey: @(kAudioFormatLinearPCM), AVSampleRateKey: @48000, AVNumberOfChannelsKey: @1, AVLinearPCMBitDepthKey: @16,
+                         AVLinearPCMIsFloatKey: @NO, AVLinearPCMIsBigEndianKey: @NO, AVLinearPCMIsNonInterleaved: @NO};
+    [to setSampleBufferDelegate:receiver queue:dispatch_queue_create("QemuMicrophone", DISPATCH_QUEUE_SERIAL)];
+    sound.input = [AVCaptureSession new];
+    if (!from || ![sound.input canAddInput:from] || ![sound.input canAddOutput:to]) {
+        fprintf(stderr, "qemu-window: no microphone on this Mac, or no permission to use it\n");
+        return;
+    }
+    [sound.input addInput:from];
+    [sound.input addOutput:to];
+    [sound.input startRunning];
 }
 static void followSound(void) {
     const bool speaker = getenv("QEMU_WINDOW_SOUND"), microphone = getenv("QEMU_WINDOW_MICROPHONE");
@@ -562,7 +573,7 @@ static void followSound(void) {
         }
         if (microphone && sound.state->recording && !sound.input) openMicrophone();
         else if (sound.input && !sound.state->recording) {
-            [sound.input stop];
+            [sound.input stopRunning];
             sound.input = nil;
         }
     });

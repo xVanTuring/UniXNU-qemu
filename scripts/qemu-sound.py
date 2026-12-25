@@ -70,7 +70,7 @@ if args.microphone:
     while done < len(samples) and state()['recording']:
         now = state()
         room = MIC_FRAMES - (now['mic_written'] - now['mic_read'])
-        due = min(int((time.time() - began + 0.02) * RATE), len(samples))   # 20 ms ahead
+        due = min(int((time.time() - began + 0.03) * RATE), len(samples))   # 30 ms ahead
         for sample in samples[done:min(due, done + max(room, 0))]:
             struct.pack_into('<h', window, MIC + 2 * (now['mic_written'] % MIC_FRAMES), sample)
             now['mic_written'] += 1

@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """List the processes of the kernel that a run-qemu.py run is executing, through its QEMU monitor.
 
-  qemu-ps.py [--run RUN_DIR] [--value SYMBOL[:BYTES] ...] [--log FILE] [--threads FILE]
+  qemu-ps.py [--run RUN_DIR] [--value SYMBOL[:BYTES] ...] [--log FILE] [--threads FILE] [--compare]
 
 Walks the kernel's allproc list and prints PID, state and name. --value prints kernel globals instead, as unsigned
 little-endian numbers of BYTES bytes (default 4), for example the display's native_legacy_stage. --log writes the
 kernel log, which this board shows neither on the screen nor on the serial port: the message buffer (msgbufp), in
 order. --threads writes the threads of the UI processes as JSON (UniXNU's thread_snapshot.py: saved user registers
-and frame records). RUN_DIR defaults to the newest out/qemu/run/<time>; the run must still be going. The struct proc
+and frame records). --compare names the pages of the kernel's read-only segments that are not as in the kernel's file. RUN_DIR defaults to the newest out/qemu/run/<time>; the run must still be going. The struct proc
 offsets are the defaults of UniXNU's scripts/qemu-entry/gdb-stop.py; --threads takes the layout of
 audit-target-display-query.py (build/display-analysis/query-plan.json, for this kernel).
 
@@ -40,6 +40,7 @@ parser.add_argument('--threads', type=Path, metavar='FILE',
                     help="write the threads of the UI processes (UniXNU's thread_snapshot.py) as JSON")
 parser.add_argument('--process', action='append', default=[], metavar='NAME',
                     help='with --threads: these processes instead of the UI processes (at most 16)')
+parser.add_argument('--compare', action='store_true', help='compare the kernel in memory with its file')
 args = parser.parse_args()
 run = run_directory(args.run)
 WORK = run.parents[1]     # out/qemu, where the kernel of this guest is
@@ -153,6 +154,36 @@ try:
             name, _, size = request.partition(':')
             value = int.from_bytes(read(symbol(name), int(size or 4)), 'little')
             print(f'{name} = {value} ({value:#x})')
+        raise SystemExit(0)
+    if args.compare:
+        kernel = (WORK / 'kernel/kernel.macho').read_bytes()
+        at = 32
+        for _ in range(int.from_bytes(kernel[16:20], 'little')):
+            command, size = (int.from_bytes(kernel[at + i:at + i + 4], 'little') for i in (0, 4))
+            if command == 0x19:                             # LC_SEGMENT_64
+                name = kernel[at + 8:at + 24].rstrip(b'\0').decode()
+                address, _, offset, length = (int.from_bytes(kernel[at + i:at + i + 8], 'little') for i in (24, 32, 40, 48))
+                writable = int.from_bytes(kernel[at + 60:at + 64], 'little') & 2
+                if length and not writable:
+                    there, file = physical(kernel_pa + address - kernel_va, length), kernel[offset:offset + length]
+                    pages = [i for i in range(0, length, 4096) if there[i:i + 4096] != file[i:i + 4096]]
+                    print(f'{name}: {address:#x}, {length:#x} bytes, physical {kernel_pa + address - kernel_va:#x}: {len(pages)} pages differ')
+                    runs = []
+                    for page in pages:
+                        if runs and page == runs[-1][1]:
+                            runs[-1][1] += 4096
+                        else:
+                            runs.append([page, page + 4096])
+                    for first, end in runs[-20:]:
+                        base = kernel_pa + address - kernel_va
+                        other = [i for i in range(first, end) if there[i] != file[i]]
+                        if len(other) <= 256:       # a small one in full: 8 bytes in memory, and in the file where they are not the same
+                            for i in range(other[0] & ~15, other[-1] + 1, 8):
+                                same = there[i:i + 8] == file[i:i + 8]
+                                print(f'    {base + i:#x} {there[i:i + 8].hex()}' + ('' if same else f' for {file[i:i + 8].hex()}'))
+                        at_ = other[0] & ~15
+                        print(f'  physical {base + other[0]:#x} to {base + other[-1]:#x}: {len(other)} bytes, {there[at_:at_ + 32].hex()} for {file[at_:at_ + 32].hex()}')
+            at += size
         raise SystemExit(0)
     if args.log:
         # struct msgbuf: magic, size, write index, read index (ints), then the buffer pointer. The buffer is a ring.

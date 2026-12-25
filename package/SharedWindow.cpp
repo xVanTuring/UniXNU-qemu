@@ -12,6 +12,7 @@
 #include <IOKit/IOTimerEventSource.h>
 #include <IOKit/IOLib.h>
 #include <kern/task.h>
+#include "QemuMetal/QemuMetalWire.h"
 
 extern "C" {
 vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
@@ -199,6 +200,22 @@ void native_shared_window_probe(void) {
     mailbox = reinterpret_cast<volatile Mailbox *>(mapping->getVirtualAddress());
     words = reinterpret_cast<volatile uint64_t *>(mapping->getVirtualAddress() + kBlocks);
     windowSize = size;
+    // Until now the window was the firmware's memory. The parts through which the programs on the Mac and the guest's processes find each other
+    // start empty; those programs leave the window alone until the magic is there (WindowHost.h).
+    const auto empty = [size](uint64_t offset, uint64_t length) {
+        if (offset + length > size) return;
+        auto *word = reinterpret_cast<volatile uint64_t *>(mapping->getVirtualAddress() + offset);     // no bzero: the memory may be mapped as a device's
+        for (uint64_t i = 0; i < length / 8; i++) word[i] = 0;
+    };
+    for (unsigned slot = 0; slot < QM_SLOTS; slot++) {
+        uint64_t offset = 0, length = 0;
+        qm_slot(size, slot, &offset, &length);
+        if (length >= QM_HEAP) empty(offset, QM_HEAP);
+    }
+    if (size > 2 * (QM_CAMERA_BYTES + QM_VIDEO_BYTES)) {
+        for (unsigned feed = 0; feed < CAMERA_FEEDS; feed++) empty(qm_camera(size) + camera_feed_offset(feed), CAMERA_FEED_HEADER);
+        for (unsigned channel = 0; channel < QM_VIDEO_CHANNELS; channel++) empty(qm_video(size) + channel * QM_VIDEO_CHANNEL_BYTES, QM_VIDEO_SETTINGS);
+    }
     mailbox->mode = writeBack ? 1 : 2;
     mailbox->answered = mailbox->request;
     __asm__ volatile("dsb sy" ::: "memory");

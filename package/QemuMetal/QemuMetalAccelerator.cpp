@@ -35,7 +35,8 @@ void proc_selfname(char *buffer, int size);
 namespace {
 constexpr UInt32 kOpenType = 0x514d;          // 'QM'
 constexpr UInt32 kCameraOpenType = 0x434d;    // 'CM': the cameras' pictures instead of a slot, for the camera service (package/Camera)
-volatile UInt8 gCamera;
+constexpr UInt32 kVideoOpenType = 0x5645;     // 'VE': a channel of the video encoder, for its plug-in in any process (package/Video)
+volatile UInt8 gCamera, gVideo[QM_VIDEO_CHANNELS];
 volatile UInt8 gSlots[QM_SLOTS];
 }
 
@@ -49,7 +50,8 @@ OSDefineMetaClassAndStructors(AGXAccelerator, IOAcceleratorES)
 class AGXDeviceUserClient : public IOUserClient {
     OSDeclareDefaultStructors(AGXDeviceUserClient)
     int slot = -1;
-    bool camera = false;
+    bool camera = false, video = false;
+    int channel = -1;
     task_t task = TASK_NULL;
     IOMemoryMap *window = nullptr;
     void giveBack();
@@ -87,7 +89,7 @@ OSDefineMetaClassAndStructors(AppleH16CamIn, IOService)
 
 static IOReturn openClient(IOService *provider, task_t owningTask, void *securityID, UInt32 type, IOUserClient **handler)
 {
-    if ((type != kOpenType && type != kCameraOpenType) || !handler) {native_qemu_metal_refusals = native_qemu_metal_refusals + 1; return kIOReturnBadArgument;}
+    if ((type != kOpenType && type != kCameraOpenType && type != kVideoOpenType) || !handler) {native_qemu_metal_refusals = native_qemu_metal_refusals + 1; return kIOReturnBadArgument;}
     AGXDeviceUserClient *client = new AGXDeviceUserClient;
     if (!client || !client->initWithTask(owningTask, securityID, type) || !client->attach(provider)) {
         OSSafeReleaseNULL(client);
@@ -118,6 +120,8 @@ bool AGXDeviceUserClient::initWithTask(task_t owningTask, void *securityToken, U
 {
     slot = -1;
     camera = type == kCameraOpenType;
+    video = type == kVideoOpenType;
+    channel = -1;
     window = nullptr;
     task = owningTask;
     return IOUserClient::initWithTask(owningTask, securityToken, type);
@@ -134,6 +138,9 @@ bool AGXDeviceUserClient::start(IOService *provider)
     char name[17] = {};
     proc_selfname(name, sizeof name);
     if (camera) return camera = !strncmp(name, "continuitycaptur", 16) && OSCompareAndSwap8(0, 1, &gCamera);
+    for (unsigned i = 0; video && i < QM_VIDEO_CHANNELS; i++)
+        if (OSCompareAndSwap8(0, 1, &gVideo[i])) {channel = (int)i; return true;}
+    if (video) return false;
     const bool server = !strncmp(name, "backboardd", sizeof name);
     for (unsigned i = server ? 0 : 1; i < (server ? 1u : QM_SLOTS); i++) {
         if (!OSCompareAndSwap8(0, 1, &gSlots[i])) continue;
@@ -147,6 +154,8 @@ void AGXDeviceUserClient::giveBack()
 {
     if (camera) gCamera = 0;
     camera = false;
+    if (channel >= 0) gVideo[channel] = 0;
+    channel = -1;
     if (slot < 0) return;
     native_qemu_metal_owners[slot][0] = 0;
     gSlots[slot] = 0;
@@ -182,9 +191,10 @@ IOReturn AGXDeviceUserClient::externalMethod(uint32_t selector, IOExternalMethod
 }
 IOReturn AGXDeviceUserClient::clientMemoryForType(UInt32 type, IOOptionBits *options, IOMemoryDescriptor **memory)
 {
-    if (type != 0 || (slot < 0 && !camera) || !memory || native_shared_window_stage < 2) return kIOReturnBadArgument;
+    if (type != 0 || (slot < 0 && !camera && channel < 0) || !memory || native_shared_window_stage < 2) return kIOReturnBadArgument;
     uint64_t offset = qm_camera(native_shared_window_size), bytes = QM_CAMERA_BYTES;
-    if (!camera) qm_slot(native_shared_window_size, (unsigned)slot, &offset, &bytes);
+    if (channel >= 0) {offset = qm_video(native_shared_window_size) + (unsigned)channel * QM_VIDEO_CHANNEL_BYTES; bytes = QM_VIDEO_CHANNEL_BYTES;}
+    else if (!camera) qm_slot(native_shared_window_size, (unsigned)slot, &offset, &bytes);
     const IOOptionBits direction = static_cast<IOOptionBits>(kIODirectionInOut) | static_cast<IOOptionBits>(kIOMemoryMapperNone);
     *memory = IOMemoryDescriptor::withAddressRange(native_shared_window_base + offset, bytes, direction, TASK_NULL);
     if (options) *options = 0;

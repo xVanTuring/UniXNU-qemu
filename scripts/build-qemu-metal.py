@@ -43,6 +43,13 @@ def run(command, **kwargs):
     subprocess.run([str(part) for part in command], check=True, **kwargs)
 
 
+VIDEO = ['-fobjc-arc', '-O2', '-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter']
+VIDEO_FRAMEWORKS = [part for name in ('CoreMedia', 'CoreVideo', 'VideoToolbox', 'CoreFoundation', 'Foundation', 'IOKit') for part in ('-framework', name)]
+
+
+WINDOW_READY = struct.pack('<Q', 0x314e495753584e55)   # package/WindowHost.h: here no kernel says it
+
+
 def host():
     OUT.mkdir(parents=True, exist_ok=True)
     run(['xcrun', 'clang', '-O1', '-g', '-c', ROOT / 'kits/AirNir/Library.c', '-o', OUT / 'Library.o'])
@@ -56,10 +63,12 @@ def host():
          '-framework', 'AVFoundation', '-framework', 'CoreImage', '-framework', 'CoreMedia', '-framework', 'CoreVideo', '-framework', 'VideoToolbox',
          '-framework', 'QuartzCore', '-framework', 'CoreGraphics', '-framework', 'Foundation', f'-Wl,-sectcreate,__TEXT,__info_plist,{information}',
          '-o', OUT / 'qemu-camera-host'])
+    # The encoder behind the guest's own (package/Video).
+    run(['xcrun', 'clang', *VIDEO, ROOT / 'kits/qemu/Video/VideoHost.m', *VIDEO_FRAMEWORKS, '-o', OUT / 'qemu-video-host'])
     # The size of QEMU's window (package/QemuWindow), for run-qemu.py --display cocoa.
     run(['xcrun', 'clang', '-fobjc-arc', '-O2', '-Wall', '-Wextra', '-Werror', '-dynamiclib', ROOT / 'kits/qemu/QemuWindow/QemuWindow.m',
          '-framework', 'AppKit', '-framework', 'Metal', '-framework', 'QuartzCore', '-framework', 'AudioToolbox',
-         '-framework', 'AVFAudio', '-o', OUT / 'qemu-window.dylib'])
+         '-framework', 'AVFoundation', '-framework', 'CoreMedia', '-o', OUT / 'qemu-window.dylib'])
     return OUT / 'qemu-metal-host'
 
 
@@ -79,6 +88,7 @@ def check():
     server, instrument = host(), instruments()
     window = OUT / 'check-window.bin'
     with window.open('wb') as f:
+        f.write(WINDOW_READY)
         f.truncate(2048 << 20)
     log = OUT / 'check-host.log'
     log.unlink(missing_ok=True)
@@ -97,6 +107,27 @@ def check():
     print(f'pictures: {OUT / "check-mac.png"}, {OUT / "check-remote.png"}; host log: {log}')
     if result.returncode or 'PASS' not in result.stdout:
         sys.exit(f'the CARenderer check failed (exit {result.returncode}); see {OUT / "qemu-metal-check.log"}')
+
+
+def check_video():
+    # The guest's encoder plug-in on this Mac, whose VideoToolbox has the same interface, with the program that serves it.
+    host()
+    run(['xcrun', 'clang', *VIDEO, '-DVIDEO_CHECK', ROOT / 'kits/qemu/Video/VideoCheck.m', ROOT / 'kits/qemu/Video/VideoEncoder.m', *VIDEO_FRAMEWORKS,
+         '-o', OUT / 'qemu-video-check'])
+    window = OUT / 'check-video-window.bin'
+    with window.open('wb') as f:
+        f.write(WINDOW_READY)
+        f.truncate(512 << 20)
+    process = subprocess.Popen([str(OUT / 'qemu-video-host'), '--window', str(window)])
+    try:
+        time.sleep(0.5)
+        result = subprocess.run([str(OUT / 'qemu-video-check'), str(window)], timeout=120)
+    finally:
+        process.terminate()
+        process.wait()
+        window.unlink(missing_ok=True)
+    if result.returncode:
+        sys.exit('the video encoder check failed')
 
 
 IDENTIFIER = 'tech.xvanturing.QemuMetal'
@@ -269,6 +300,22 @@ def camera_plugin():
     return re.search(r'^CDHash=([a-f0-9]{40})$', detail, re.M)[1]
 
 
+VIDEOENCODERS = OUT / 'videoencoders'
+
+
+def video_encoder():
+    # package/Video/VideoEncoder.m, shown in /System/Library/VideoEncoders under the one name of VideoToolbox's list that the system leaves free.
+    shutil.rmtree(VIDEOENCODERS, ignore_errors=True)
+    VIDEOENCODERS.mkdir(parents=True)
+    sdk = subprocess.check_output(['xcrun', '--sdk', 'iphoneos', '--show-sdk-path'], text=True).strip()
+    library = VIDEOENCODERS / 'ExampleIPB.videoencoder'
+    run(['xcrun', 'clang', '-target', 'arm64-apple-ios17.4', '-isysroot', sdk, '-dynamiclib', *VIDEO, '-fvisibility=hidden',
+         '-install_name', '/System/Library/VideoEncoders/ExampleIPB.videoencoder', ROOT / 'kits/qemu/Video/VideoEncoder.m', *VIDEO_FRAMEWORKS, '-o', library])
+    run(['codesign', '--force', '--sign', '-', '--pagesize', '4096', '--identifier', 'tech.xvanturing.videoencoder', library])
+    detail = subprocess.run(['codesign', '--display', '--verbose=4', library], capture_output=True, text=True, check=True).stderr
+    return re.search(r'^CDHash=([a-f0-9]{40})$', detail, re.M)[1]
+
+
 # package/Camera/Camera.m, in this order: from the smallest size, as mediaserverd sorts them. The camera has each in video range ('420v') and
 # in full range ('420f'), the table only the first: mediaserverd adds the second to it itself, with the first one's number, which
 # package/Camera/CameraPlugin.m puts right.
@@ -280,7 +327,8 @@ def camera_sources():
     # camera hardware it finds and lists a camera extension's as external ones, which Camera and most applications leave alone. This one
     # has the extension's two as the iPad's back and front wide-angle camera: the keys and values are those it makes for them itself, but
     # for the kind (DeviceType 2, not 15), the position and the names. It takes the table for its own while the OS build and the model
-    # fit. Without HEVC, which would need the encoder of an iPad's chip.
+    # fit. H264Settings are those of this model (CMCapture.framework/J120/AVCaptureSession.plist): the most a film may have, without which it has
+    # no size and no pictures.
     presets = {
         (640, 480): ['AVCaptureSessionPreset640x480'], (1280, 720): ['AVCaptureSessionPresetiFrame1280x720', 'AVCaptureSessionPreset1280x720'],
         (1920, 1080): ['AVCaptureSessionPreset1920x1080', 'AVCaptureSessionPresetHigh'], (1440, 1080): ['AVCaptureSessionPresetPhoto']}
@@ -302,8 +350,22 @@ def camera_sources():
             'CaptureDeviceID': device, 'UniqueID': identifier, 'ModelID': identifier, 'Manufacturer': 'Apple Inc.', 'LocalizedName': name,
             'NonLocalizedName': name, 'DeviceType': 2, 'SourceType': 1, 'Position': place + 1, 'HEVC': False, 'PrefersHEVC': False, 'HEIF': False, 'Exposure': 0,
             'Focus': 0, 'ManualFocus': 0, 'WhiteBalance': 0, 'DefaultWhiteBalanceGains': struct.pack('<3f', 1, 1, 1), 'Flash': False}})
+    # The microphone, as mediaserverd makes its entry from this model's AVCaptureSession.plist: without it films have no sound.
+    microphone = 'com.apple.avfoundation.avcapturedevice.built-in_audio:0'
+    usual = {'PreferredSampleRate': 44100, 'BitRatePerChannelForPreferredSampleRate': 96000, 'VBRCodecQualityForPreferredSampleRate': 91,
+             'BitRateStrategyForPreferredSampleRate': 'AVAudioBitRateStrategy_Variable'}
+    small = {'RequiredNumChannels': 1, 'RequiredSampleRate': 22050, 'RequiredBitRatePerChannel': 24000}
+    sources.append({'MediaType': 'soun', 'Attributes': {
+        'UniqueID': microphone, 'ModelID': microphone, 'NonLocalizedName': 'Microphone', 'LocalizedName': 'iPad Microphone', 'Manufacturer': 'Apple Inc.',
+        'DeviceType': 1, 'SourceType': 2, 'PrefersDecoupledIO': True, 'AudioSettingsForPresetsMap': {
+            **{'AVCaptureSessionPreset' + name: usual for name in ('High', 'High60', 'Medium', 'Photo', 'Photo2592x1936', 'InputPriority', 'VoicemailGreeting', '640x480',
+                                                                   '1280x720', '1920x1080', '3840x2160', 'iFrame960x540', 'iFrame1280x720')},
+            **{'AVCaptureSessionPreset' + name: {**usual, **small} for name in ('Low', '352x288')}}}})
     return {'VolatileDomainMigrationCompleted': True, 'CaptureSourceInfo': {
         'Version': 197, 'BuildVersion': '21H461', 'DeviceModel': 'J120', 'ExperimentsEnabled': False, 'Sources': sources,
+        'H264Settings': {'Video': {'MaxWidth': 4096, 'MaxHeight': 4096}, 'Photo': {'MaxWidth': 4096, 'MaxHeight': 4096},
+                         'MinMacroblocksForHighProfileUpTo30fps': 3600, 'MinMacroblocksForHighProfileAbove30fps': 1201,
+                         'UsesQuantizationScalingMatrix_H264_Steep_16_48': True},
         'CommonSettings': {'HEVCPreferred': False, 'wideColorSupported': True}}}
 
 
@@ -400,7 +462,7 @@ def seed():
             for path in [target, *target.rglob('*')]:
                 os.chmod(path, 0o755 if path.is_dir() or path.name == 'QemuMetal' else 0o644)
             for source, place in [*extra, (APPLICATIONS, 'applications'), (LIBEXEC, 'libexec'),
-                                  (MEDIACAPTURE, 'mediacapture')]:
+                                  (MEDIACAPTURE, 'mediacapture'), (VIDEOENCODERS, 'videoencoders')]:
                 target = mount / 'ngpu' / place
                 shutil.rmtree(target, ignore_errors=True)
                 target.parent.mkdir(parents=True, exist_ok=True)
@@ -507,10 +569,10 @@ def guest_tool():
 def guest():
     OUT.mkdir(parents=True, exist_ok=True)
     auth = apple_auth()
-    trust(bundle(), agent(), camera(), camera_plugin(), *applications(), guest_tool(), *auth['cdhashes'].values())
+    trust(bundle(), agent(), camera(), camera_plugin(), video_encoder(), *applications(), guest_tool(), *auth['cdhashes'].values())
     seed()
 
 
 if __name__ == '__main__':
     action = sys.argv[1] if len(sys.argv) > 1 else 'check'
-    {'host': host, 'instruments': instruments, 'check': check, 'guest': guest}[action]()
+    {'host': host, 'instruments': instruments, 'check': check, 'check-video': check_video, 'guest': guest}[action]()
