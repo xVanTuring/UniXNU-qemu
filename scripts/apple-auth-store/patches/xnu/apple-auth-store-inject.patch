@@ -14,7 +14,7 @@ matches an enabled rule's exact code-signing identity.
 diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
-@@ -6898,5 +6898,217 @@ exec_extract_strings(struct image_params *imgp)
+@@ -6898,5 +6898,218 @@ exec_extract_strings(struct image_params *imgp)
  	}
  
 +	/*
@@ -103,6 +103,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 +			"amsaccountsd",
 +			"amsengagementd",
 +			"storekitd",
++			"StoreKitUIService",
 +			"jetpackassetd",
 +			"itunescloudd",
 +			"MobileStore",
@@ -248,7 +249,7 @@ diff --git a/security/mac_base.c b/security/mac_base.c
  
  /*
   * define MB_DEBUG to display run-time debugging information
-@@ -1614,5 +1616,154 @@ __mac_syscall(proc_t p, struct __mac_syscall_args *uap, int *retv __unused)
+@@ -1614,5 +1616,155 @@ __mac_syscall(proc_t p, struct __mac_syscall_args *uap, int *retv __unused)
  	}
  
  done:
@@ -322,6 +323,7 @@ diff --git a/security/mac_base.c b/security/mac_base.c
 +			"com.apple.amsaccountsd",
 +			"com.apple.amsengagementd",
 +			"com.apple.storekitd",
++			"com.apple.ios.StoreKitUIService",
 +			"com.apple.jetpackassetd",
 +			"com.apple.itunescloudd",
 +			"com.apple.MobileStore",

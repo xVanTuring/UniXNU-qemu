@@ -5505,6 +5505,202 @@ try_hook_pat(void)
 	}
 }
 
+/* ============================================================================
+ * SUMescalSession — iTunesStoreUI App Store account creation (FairPlay SAP) -> sapd
+ *
+ * The "Create New Apple ID" sheet (StoreKitUIService) opens its signing session through
+ * SUMescalSession, a third FairPlay SAP wrapper distinct from AMSMescalFairPlay and
+ * SSVFairPlaySAPSession. Its native -init calls FairPlaySAPInit in-process, which fails
+ * here with -42184 (no FairPlay hardware), so -init returns nil and the whole signup
+ * session never opens ("Mescal setup finished without a session" -> blank sheet).
+ *
+ * We give it a sapd-backed stub: the daemon (127.0.0.1:8099) holds the real SAP session;
+ * init/exchange/isComplete just satisfy SUSetupMescalSessionOperation's run(), while
+ * prime/verify/sign route to sapd's /prime, /verify-prime and /sign on one shared session.
+ * NEVER call the original method on a stub (its dispatch queue is nil -> crash).
+ * ============================================================================ */
+
+static long
+rw_su_sapd(const char *path, NSString *method, NSData *data, int total_ms, NSData **out)
+{
+	long status = 0;
+	int conn_err = 0;
+	NSData *body = rw_loopback_http_request(8099u, path, method,
+	    data != nil ? @{ @"Content-Type": @"application/octet-stream" } : nil, data,
+	    300, total_ms, 262144u, &status, &conn_err);
+	if (out != NULL) {
+		*out = body;
+	}
+	return status;
+}
+
+static NSData *
+rw_su_dummy(void)
+{
+	static const uint8_t one = 1u;
+	return [NSData dataWithBytes:&one length:1];
+}
+
+static id (*orig_su_init)(id, SEL) __attribute__((ns_returns_retained));
+__attribute__((ns_returns_retained))
+static id
+hook_su_init(__attribute__((ns_consumed)) id self, SEL _cmd)
+{
+	/* Do NOT call the native init: it runs FairPlaySAPInit, fails, and returns nil. The
+	 * alloc'd instance is zero-filled; every ivar-touching method below is hooked, so the
+	 * nil _dispatchQueue / _session are never dereferenced. */
+	if (self != nil) {
+		objc_setAssociatedObject(self, kRwFpStubKey, @YES, OBJC_ASSOCIATION_RETAIN);
+	}
+	return self;
+}
+
+static id (*orig_su_exch)(id, SEL, id, NSError *__autoreleasing *);
+static id
+hook_su_exch(id self, SEL _cmd, id data, NSError *__autoreleasing *error)
+{
+	if (objc_getAssociatedObject(self, kRwFpStubKey) != nil) {
+		/* Called from the operation's run() (off the eventual main-thread prime): establish
+		 * the sapd session now so the later /prime is a fast local call. */
+		(void)rw_su_sapd("/warmup", @"GET", nil, 20000, NULL);
+		if (error != NULL) {
+			*error = nil;
+		}
+		return rw_su_dummy();
+	}
+	return orig_su_exch != NULL ? orig_su_exch(self, _cmd, data, error) : nil;
+}
+
+static BOOL (*orig_su_complete)(id, SEL);
+static BOOL
+hook_su_complete(id self, SEL _cmd)
+{
+	if (objc_getAssociatedObject(self, kRwFpStubKey) != nil) {
+		return YES;
+	}
+	return orig_su_complete != NULL ? orig_su_complete(self, _cmd) : NO;
+}
+
+static id (*orig_su_prime)(id, SEL, id, NSError *__autoreleasing *);
+static id
+hook_su_prime(id self, SEL _cmd, id data, NSError *__autoreleasing *error)
+{
+	if (objc_getAssociatedObject(self, kRwFpStubKey) != nil) {
+		NSData *in = [data isKindOfClass:[NSData class]] ? data : [NSData data];
+		NSData *sig = nil;
+		long st = rw_su_sapd("/prime", @"POST", in, 9000, &sig);
+		if (st == 200 && sig.length > 0) {
+			rw_log("unixnu_auth[%s]: SU prime %lu -> %lu B\n", g_proc,
+			    (unsigned long)in.length, (unsigned long)sig.length);
+			if (error != NULL) {
+				*error = nil;
+			}
+			return sig;
+		}
+		rw_log("unixnu_auth[%s]: SU prime failed (sapd status=%ld)\n", g_proc, st);
+		if (error != NULL) {
+			*error = [NSError errorWithDomain:@"SUMescalErrorDomain" code:-42184 userInfo:nil];
+		}
+		return nil;
+	}
+	return orig_su_prime != NULL ? orig_su_prime(self, _cmd, data, error) : nil;
+}
+
+static BOOL (*orig_su_verify)(id, SEL, id, NSError *__autoreleasing *);
+static BOOL
+hook_su_verify(id self, SEL _cmd, id sig, NSError *__autoreleasing *error)
+{
+	if (objc_getAssociatedObject(self, kRwFpStubKey) != nil) {
+		NSData *in = [sig isKindOfClass:[NSData class]] ? sig : [NSData data];
+		long st = rw_su_sapd("/verify-prime", @"POST", in, 9000, NULL);
+		if (error != NULL) {
+			*error = nil;
+		}
+		return st == 200 ? YES : NO;
+	}
+	return orig_su_verify != NULL ? orig_su_verify(self, _cmd, sig, error) : NO;
+}
+
+static id (*orig_su_sign)(id, SEL, id, NSError *__autoreleasing *);
+static id
+hook_su_sign(id self, SEL _cmd, id data, NSError *__autoreleasing *error)
+{
+	if (objc_getAssociatedObject(self, kRwFpStubKey) != nil) {
+		NSData *in = [data isKindOfClass:[NSData class]] ? data : [NSData data];
+		NSData *sig = nil;
+		long st = rw_su_sapd("/sign", @"POST", in, 9000, &sig);
+		if (st == 200 && sig.length > 0) {
+			if (error != NULL) {
+				*error = nil;
+			}
+			return sig;
+		}
+		if (error != NULL) {
+			*error = [NSError errorWithDomain:@"SUMescalErrorDomain" code:-42184 userInfo:nil];
+		}
+		return nil;
+	}
+	return orig_su_sign != NULL ? orig_su_sign(self, _cmd, data, error) : nil;
+}
+
+/* SUSetupMescalSessionOperation drives the native SAP cert round-trips. Since sapd owns the
+ * real handshake, these return a non-nil placeholder so run() skips straight to isComplete.
+ * The operation exists only for this signup session, so no legitimate caller is affected. */
+static id (*orig_su_setupcert)(id, SEL, NSError *__autoreleasing *);
+static id
+hook_su_setupcert(id self, SEL _cmd, NSError *__autoreleasing *error)
+{
+	if (error != NULL) {
+		*error = nil;
+	}
+	return rw_su_dummy();
+}
+
+static id (*orig_su_setupwith)(id, SEL, id, NSError *__autoreleasing *);
+static id
+hook_su_setupwith(id self, SEL _cmd, id data, NSError *__autoreleasing *error)
+{
+	if (error != NULL) {
+		*error = nil;
+	}
+	return rw_su_dummy();
+}
+
+static void
+install_store_ui_mescal_hooks(void)
+{
+	static int done = 0;
+	if (done) {
+		return;
+	}
+	int cnt = 0;
+	if (objc_getClass("SUMescalSession") != Nil) {
+		cnt += rw_hook_method("SUMescalSession", "init", false,
+		    (IMP)hook_su_init, (IMP *)&orig_su_init) ? 1 : 0;
+		cnt += rw_hook_method("SUMescalSession", "exchangeData:error:", false,
+		    (IMP)hook_su_exch, (IMP *)&orig_su_exch) ? 1 : 0;
+		cnt += rw_hook_method("SUMescalSession", "isComplete", false,
+		    (IMP)hook_su_complete, (IMP *)&orig_su_complete) ? 1 : 0;
+		cnt += rw_hook_method("SUMescalSession", "primeForAccountCreationWithData:error:", false,
+		    (IMP)hook_su_prime, (IMP *)&orig_su_prime) ? 1 : 0;
+		cnt += rw_hook_method("SUMescalSession", "verifyPrimeSignature:error:", false,
+		    (IMP)hook_su_verify, (IMP *)&orig_su_verify) ? 1 : 0;
+		cnt += rw_hook_method("SUMescalSession", "signData:error:", false,
+		    (IMP)hook_su_sign, (IMP *)&orig_su_sign) ? 1 : 0;
+	}
+	if (objc_getClass("SUSetupMescalSessionOperation") != Nil) {
+		cnt += rw_hook_method("SUSetupMescalSessionOperation", "_setupSAPCertificate:", false,
+		    (IMP)hook_su_setupcert, (IMP *)&orig_su_setupcert) ? 1 : 0;
+		cnt += rw_hook_method("SUSetupMescalSessionOperation", "_setupSAPWithData:error:", false,
+		    (IMP)hook_su_setupwith, (IMP *)&orig_su_setupwith) ? 1 : 0;
+	}
+	if (cnt > 0) {
+		done = 1;
+		rw_record_boot_hooks(RW_GRP_SSV, cnt);
+		rw_log("unixnu_auth[%s]: SU account-creation mescal hooks installed (%d)\n", g_proc, cnt);
+	}
+}
+
 static void
 install_mescal_hooks(void)
 {
@@ -5566,6 +5762,7 @@ install_mescal_hooks(void)
 			}
 		}
 	}
+	install_store_ui_mescal_hooks();
 	install_fp_guard_hooks();
 }
 

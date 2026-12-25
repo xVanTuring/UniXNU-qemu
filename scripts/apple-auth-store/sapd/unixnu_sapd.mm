@@ -8,7 +8,9 @@
 //   2. FairPlay SAP (App Store / Media Services Mescal, optional when .so staged):
 //      Runs Apple Music arm64-v8a libstoreapi.so + libCoreFP.so inside Unicorn arm64,
 //      performs live FairPlay SAP v1 (mode 200) handshake, and serves
-//      POST /sign (/mescal-sign, /mescal).
+//      POST /sign (/mescal-sign, /mescal), plus account-creation priming on the same session:
+//      POST /prime (FairPlaySAPPrimeForAction, action 100), POST /verify-prime
+//      (FairPlaySAPProcessResponse) and GET /warmup (establish the session off the caller's thread).
 //   3. GET /health -> unified JSON status for both engines (zero boot-time network I/O).
 //
 // Compiled as standard arm64 (NOT arm64e) so Unicorn JIT calls do not emit PAC.
@@ -806,6 +808,8 @@ struct SapService {
     uint64_t fn_exch = 0;
     uint64_t fn_sign = 0;
     uint64_t fn_tear = 0;
+    uint64_t fn_prime = 0;   // FairPlaySAPPrimeForAction (account-creation priming)
+    uint64_t fn_proc = 0;    // FairPlaySAPProcessResponse (verify server priming reply)
 
     uint64_t hw_g = 0;
     uint64_t sap_ctx = 0;
@@ -814,6 +818,7 @@ struct SapService {
 
     uint64_t signed_count = 0;
     uint64_t handshake_count = 0;
+    uint64_t prime_count = 0;
 
     void load_or_create_hwid(FairPlayHWInfo &hw) {
         memset(&hw, 0, sizeof(hw));
@@ -900,9 +905,17 @@ struct SapService {
         fn_exch = storeapi->exports["Mib5yocT"];
         fn_sign = storeapi->exports["Fc3vhtJDvr"];
         fn_tear = storeapi->exports["IPaI1oem5iL"];
+        // Optional: account-creation priming (FairPlaySAPPrimeForAction / ...ProcessResponse).
+        // Absent exports leave /prime and /verify-prime disabled; /sign keeps working.
+        fn_prime = storeapi->exports["jfkdDAjba3jd"];
+        fn_proc  = storeapi->exports["gLg1CWr7p"];
         if (!fn_load || !fn_init || !fn_exch || !fn_sign) {
             os_log_error(g_log, "unixnu-sapd: missing libstoreapi.so SAP exports");
             return false;
+        }
+        if (!fn_prime || !fn_proc) {
+            os_log_error(g_log, "unixnu-sapd: SAP priming exports absent (prime=%llu proc=%llu); /prime disabled",
+                         (unsigned long long)fn_prime, (unsigned long long)fn_proc);
         }
 
         uint64_t dir_g = eng.alloc_cstr(eng.active_lib_dir);
@@ -1138,6 +1151,79 @@ struct SapService {
                 os_log_error(g_log, "unixnu-sapd: FairPlaySAPSign attempt=%d failed rc=%d len=%u; resetting session",
                              attempt, rc, sig_len);
                 teardown_sap_locked();
+            }
+        }
+        pthread_mutex_unlock(&mu);
+        return ok;
+    }
+
+    // Establish the SAP session off the caller's critical path (so a later /prime on
+    // StoreKitUIService's main thread is a fast local call, not a full network handshake).
+    bool warmup() {
+        pthread_mutex_lock(&mu);
+        bool ok = ensure_sap_session_locked();
+        pthread_mutex_unlock(&mu);
+        return ok;
+    }
+
+    // FairPlaySAPPrimeForAction on the live session: the priming signature the account-creation
+    // request must carry. Shares sap_ctx with sign_bytes/process_response so the whole flow is one session.
+    bool prime_bytes(int action, const uint8_t *data, size_t len, std::vector<uint8_t> &out) {
+        out.clear();
+        if (!fn_prime) return false;
+        pthread_mutex_lock(&mu);
+        bool ok = false;
+        if (ensure_sap_session_locked()) {
+            uint64_t msg_g = eng.gmalloc(len ? len : 1);
+            if (len > 0 && msg_g) uc_mem_write(eng.uc, msg_g, data, len);
+            uint64_t out_ptr_g = eng.gmalloc(8);
+            uint64_t out_len_g = eng.gmalloc(4);
+            uint64_t zero = 0;
+            uc_mem_write(eng.uc, out_ptr_g, &zero, 8);
+            uc_mem_write(eng.uc, out_len_g, &zero, 4);
+
+            int32_t rc = (int32_t)eng.call(fn_prime, sap_ctx, (uint64_t)(uint32_t)action,
+                                           msg_g, (uint64_t)len, out_ptr_g, out_len_g);
+            uint64_t sig_p = 0;
+            uint32_t sig_len = 0;
+            uc_mem_read(eng.uc, out_ptr_g, &sig_p, 8);
+            uc_mem_read(eng.uc, out_len_g, &sig_len, 4);
+            eng.gfree(msg_g);
+            eng.gfree(out_ptr_g);
+            eng.gfree(out_len_g);
+
+            if (rc == 0 && sig_p && sig_len > 0) {
+                out.resize(sig_len);
+                uc_mem_read(eng.uc, sig_p, out.data(), sig_len);
+                eng.gfree(sig_p);
+                prime_count++;
+                os_log_error(g_log, "unixnu-sapd: primed #%llu action=%d (%zu B -> %u B)",
+                             (unsigned long long)prime_count, action, len, sig_len);
+                ok = true;
+            } else {
+                if (sig_p) eng.gfree(sig_p);
+                os_log_error(g_log, "unixnu-sapd: FairPlaySAPPrimeForAction failed rc=%d action=%d len=%zu",
+                             rc, action, len);
+            }
+        }
+        pthread_mutex_unlock(&mu);
+        return ok;
+    }
+
+    // FairPlaySAPProcessResponse: fold the server's priming reply back into the live session
+    // so subsequent signs match. Never re-handshakes (that would orphan the primed session).
+    bool process_response(const uint8_t *sig, size_t len) {
+        if (!fn_proc) return false;
+        pthread_mutex_lock(&mu);
+        bool ok = false;
+        if (sap_ctx != 0 || ensure_sap_session_locked()) {
+            uint64_t sig_g = eng.gmalloc(len ? len : 1);
+            if (len > 0 && sig_g) uc_mem_write(eng.uc, sig_g, sig, len);
+            int32_t rc = (int32_t)eng.call(fn_proc, sap_ctx, sig_g, (uint64_t)len, 0, 0);
+            eng.gfree(sig_g);
+            ok = (rc == 0);
+            if (!ok) {
+                os_log_error(g_log, "unixnu-sapd: FairPlaySAPProcessResponse failed rc=%d len=%zu", rc, len);
             }
         }
         pthread_mutex_unlock(&mu);
@@ -1926,6 +2012,50 @@ static void handle_client(int cfd) {
                 const char *m = "{\"error\":\"nac_sign_failed\"}";
                 send_http_response(cfd, 503, "Service Unavailable", "application/json", m, strlen(m));
             }
+            close(cfd);
+            return;
+        }
+
+        if (fuxi_ani_path_is_endpoint(path.c_str(), "/warmup")) {
+            bool ok = g_sap.warmup();
+            const char *m = ok ? "{\"ok\":true}" : "{\"ok\":false}";
+            send_http_response(cfd, ok ? 200 : 503, ok ? "OK" : "Service Unavailable",
+                               "application/json", m, strlen(m));
+            close(cfd);
+            return;
+        }
+
+        // Account-creation priming: /prime returns the FairPlaySAPPrimeForAction signature,
+        // /verify-prime folds the server's reply back into the session.
+        if (fuxi_ani_path_is_endpoint(path.c_str(), "/prime")) {
+            if (method != "POST") {
+                const char *m = "{\"error\":\"method_not_allowed\"}";
+                send_http_response(cfd, 405, "Method Not Allowed", "application/json", m, strlen(m));
+                close(cfd);
+                return;
+            }
+            std::vector<uint8_t> sig;
+            if (g_sap.prime_bytes(100, body.data(), body.size(), sig) && !sig.empty()) {
+                send_http_response(cfd, 200, "OK", "application/octet-stream", sig.data(), sig.size());
+            } else {
+                const char *m = "{\"error\":\"sap_prime_failed\"}";
+                send_http_response(cfd, 503, "Service Unavailable", "application/json", m, strlen(m));
+            }
+            close(cfd);
+            return;
+        }
+
+        if (fuxi_ani_path_is_endpoint(path.c_str(), "/verify-prime")) {
+            if (method != "POST") {
+                const char *m = "{\"error\":\"method_not_allowed\"}";
+                send_http_response(cfd, 405, "Method Not Allowed", "application/json", m, strlen(m));
+                close(cfd);
+                return;
+            }
+            bool ok = g_sap.process_response(body.data(), body.size());
+            const char *m = ok ? "{\"ok\":true}" : "{\"error\":\"sap_process_failed\"}";
+            send_http_response(cfd, ok ? 200 : 503, ok ? "OK" : "Service Unavailable",
+                               "application/json", m, strlen(m));
             close(cfd);
             return;
         }

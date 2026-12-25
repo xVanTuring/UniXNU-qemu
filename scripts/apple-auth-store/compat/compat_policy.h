@@ -562,6 +562,7 @@ rw_proc_is_store_proc(const char *proc)
 		"amsaccountsd",
 		"amsengagementd",
 		"storekitd",
+		"StoreKitUIService",
 		"jetpackassetd",
 		"itunesstored",
 	};
