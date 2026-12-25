@@ -11,7 +11,9 @@
 // even number is a whole new frame, which a thread of its own takes with the GPU, and takes again if a copy began meanwhile. Nothing is drawn
 // while nothing changes, except twice a second for what is written without the count: the loader, a panic. The view takes no events, so
 // mouse and keys go to QEMU's as before. QEMU_WINDOW_PLAIN=1 leaves the drawing to QEMU, and so does anything this does not know.
+#import <AVFAudio/AVFAudio.h>
 #import <AppKit/AppKit.h>
+#import <AudioToolbox/AudioToolbox.h>
 #import <Metal/Metal.h>
 #import <QuartzCore/QuartzCore.h>
 #import <dlfcn.h>
@@ -462,6 +464,111 @@ static bool handled(NSView *view, SEL selector, NSEvent *event) {
     return [gestures take:event] || originalHandle(view, selector, event);
 }
 
+// The guest's sound (package/Sound.cpp): its speaker's ring in the shared window, on this Mac's output, with QEMU_WINDOW_SOUND=1; and with
+// QEMU_WINDOW_MICROPHONE=1 this Mac's microphone in the other ring, only while an application in the guest records. The guest puts frames in
+// every 4 ms, by a clock that is not the Mac's output's: a reserve of 30 ms takes up both, and when it has run out or grown too long the
+// next frames are taken from its middle.
+typedef struct {
+    uint64_t magic;
+    uint32_t playing, recording;
+    _Atomic uint64_t written, micWritten, micRead;
+    uint32_t volume;
+} Sound;
+enum {kSpeakerFrames = 3072, kMicFrames = 2048, kReserve = 1440};
+static struct {
+    volatile Sound *state;
+    const int16_t *speaker;
+    int16_t *microphone;
+    AudioUnit output;
+    AVAudioEngine *input;
+    uint64_t read;
+    bool ready, runs;
+    unsigned idle;
+} sound;
+static OSStatus play(void *context __unused, AudioUnitRenderActionFlags *flags, const AudioTimeStamp *when __unused, UInt32 bus __unused, UInt32 count,
+                     AudioBufferList *list) {
+    int16_t *to = list->mBuffers[0].mData;
+    const uint64_t written = atomic_load_explicit(&sound.state->written, memory_order_acquire);
+    uint64_t there = written > sound.read ? written - sound.read : 0;
+    if ((!sound.ready && there >= kReserve) || there > kSpeakerFrames - 512) {
+        sound.read = written - kReserve;
+        there = kReserve;
+        sound.ready = true;
+    }
+    const UInt32 now = sound.ready ? (UInt32)MIN(there, count) : 0;
+    for (UInt32 i = 0; i < now; i++, sound.read++) memcpy(to + 2 * i, sound.speaker + 2 * (sound.read % kSpeakerFrames), 4);
+    memset(to + 2 * now, 0, 4 * (count - now));
+    if (now < count) sound.ready = false;
+    if (!now) *flags |= kAudioUnitRenderAction_OutputIsSilence;
+    return noErr;
+}
+static bool openOutput(void) {
+    const AudioComponentDescription wanted = {.componentType = kAudioUnitType_Output, .componentSubType = kAudioUnitSubType_DefaultOutput,
+                                              .componentManufacturer = kAudioUnitManufacturer_Apple};
+    const AudioStreamBasicDescription format = {.mSampleRate = 48000, .mFormatID = kAudioFormatLinearPCM,
+        .mFormatFlags = kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked, .mBytesPerPacket = 4, .mFramesPerPacket = 1, .mBytesPerFrame = 4,
+        .mChannelsPerFrame = 2, .mBitsPerChannel = 16};
+    const AURenderCallbackStruct callback = {.inputProc = play};
+    AudioComponent component = AudioComponentFindNext(NULL, &wanted);
+    return component && !AudioComponentInstanceNew(component, &sound.output) &&
+        !AudioUnitSetProperty(sound.output, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Input, 0, &format, sizeof format) &&
+        !AudioUnitSetProperty(sound.output, kAudioUnitProperty_SetRenderCallback, kAudioUnitScope_Input, 0, &callback, sizeof callback) &&
+        !AudioUnitInitialize(sound.output);
+}
+static void openMicrophone(void) {
+    sound.input = [AVAudioEngine new];
+    AVAudioInputNode *node = sound.input.inputNode;
+    AVAudioFormat *from = [node outputFormatForBus:0];
+    AVAudioFormat *mono = [[AVAudioFormat alloc] initWithCommonFormat:AVAudioPCMFormatInt16 sampleRate:48000 channels:1 interleaved:YES];
+    AVAudioConverter *converter = from.sampleRate > 0 ? [[AVAudioConverter alloc] initFromFormat:from toFormat:mono] : nil;
+    if (!converter) return;
+    [node installTapOnBus:0 bufferSize:512 format:from error:nil block:^(AVAudioPCMBuffer *buffer, AVAudioTime *when __unused) {
+        AVAudioPCMBuffer *made = [[AVAudioPCMBuffer alloc] initWithPCMFormat:mono frameCapacity:(AVAudioFrameCount)(buffer.frameLength * 48000 / from.sampleRate) + 64];
+        __block BOOL given = NO;
+        [converter convertToBuffer:made error:nil withInputFromBlock:^AVAudioBuffer *(AVAudioPacketCount packets __unused, AVAudioConverterInputStatus *status) {
+            *status = given ? AVAudioConverterInputStatus_NoDataNow : AVAudioConverterInputStatus_HaveData;
+            if (given) return nil;
+            given = YES;
+            return buffer;
+        }];
+        uint64_t written = atomic_load(&sound.state->micWritten);
+        for (AVAudioFrameCount i = 0; i < made.frameLength; i++) sound.microphone[written++ % kMicFrames] = made.int16ChannelData[0][i];
+        atomic_store_explicit(&sound.state->micWritten, written, memory_order_release);
+    }];
+    [sound.input startAndReturnError:nil];
+}
+static void followSound(void) {
+    const bool speaker = getenv("QEMU_WINDOW_SOUND"), microphone = getenv("QEMU_WINDOW_MICROPHONE");
+    if (!sharedPage() || !(speaker || microphone)) return;
+    sound.state = (volatile Sound *)(sharedPage() + 0xb800);
+    sound.microphone = (int16_t *)(sharedPage() + 0xc000);
+    sound.speaker = (const int16_t *)(sharedPage() + 0xd000);
+    static dispatch_source_t timer;
+    timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_queue_create("QemuSound", DISPATCH_QUEUE_SERIAL));
+    dispatch_source_set_timer(timer, DISPATCH_TIME_NOW, 20 * NSEC_PER_MSEC, 5 * NSEC_PER_MSEC);
+    dispatch_source_set_event_handler(timer, ^{
+        if (sound.state->magic != 0x31444e554f535145) return;       // "EQSOUND1"
+        // The Mac's devices are open while the guest uses its own, and two seconds longer.
+        const bool playing = sound.state->playing;
+        sound.idle = playing ? 0 : sound.idle + 1;
+        if (speaker && playing && !sound.runs) {
+            if (!sound.output && !openOutput()) return;
+            sound.read = atomic_load(&sound.state->written);
+            sound.ready = false;
+            sound.runs = !AudioOutputUnitStart(sound.output);
+        } else if (sound.runs && sound.idle > 100) {
+            AudioOutputUnitStop(sound.output);
+            sound.runs = false;
+        }
+        if (microphone && sound.state->recording && !sound.input) openMicrophone();
+        else if (sound.input && !sound.state->recording) {
+            [sound.input stop];
+            sound.input = nil;
+        }
+    });
+    dispatch_resume(timer);
+}
+
 static NSView *viewOfClass(NSView *view, Class class) {
     if ([view isKindOfClass:class]) return view;
     for (NSView *child in view.subviews) {
@@ -514,5 +621,6 @@ __attribute__((constructor)) static void loaded(void) {
         NSTimer *timer = [NSTimer timerWithTimeInterval:0.25 target:fitter selector:@selector(fit:) userInfo:nil repeats:YES];
         [NSRunLoop.mainRunLoop addTimer:timer forMode:NSRunLoopCommonModes];
         drawHere();
+        followSound();
     });
 }

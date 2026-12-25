@@ -149,6 +149,11 @@ def main():
                            ('ui-background-quality', struct.pack('<I', 100)), ('ui-weather-quality', struct.pack('<I', 100))):
             put(product, key, value)
         # The cameras of package/Camera, in the words of that tree's node, without what they cannot do: focus, flash, bursts, slow motion.
+        # The model as a number (the same for every iPad7,1; UniXNU's profile has it too). Without it the audio service knows no device, and has
+        # no routes for recording; and the node it looks for next to it.
+        put(product, 'product-id', bytes.fromhex('e9fefef6e6f9d12a5ba1a2551866cbbd749f0ec3'))
+        if not any(c[0] == 'audio' for c in product[2]):
+            product[2].append(['audio', [('name', b'audio\0'), ('wireless-splitter', struct.pack('<I', 1))], []])
         if not any(c[0] == 'camera' for c in product[2]):
             product[2].append(['camera', [('name', b'camera\0')] + [(key, struct.pack('<I', value)) for key, value in (
                 ('video-cap', 2), ('rear-max-video-zoom', 3), ('front-max-video-zoom', 1), ('rear-max-video-frame_rate', 30),

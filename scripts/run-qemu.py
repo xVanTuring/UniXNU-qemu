@@ -81,6 +81,11 @@ parser.add_argument('--camera', metavar='BACK[,FRONT]',
                     help='with --metal, what the guest\'s cameras see (package/Camera): a picture, a film, which repeats, or "mac" for '
                          'this Mac\'s camera, which macOS asks permission for and which only runs while the guest uses it. A camera '
                          'without a source shows a test picture; scripts/qemu-camera.py changes the source of a running guest')
+parser.add_argument('--sound', choices=('mac', 'off'), default='mac',
+                    help='play the guest\'s sound on this Mac (with a window: --display cocoa); scripts/qemu-sound.py records it either way')
+parser.add_argument('--microphone', choices=('off', 'mac'), default='off',
+                    help='what the guest\'s microphone hears: nothing, or this Mac\'s, which macOS asks you to allow; scripts/qemu-sound.py '
+                         'plays a file to it')
 parser.add_argument('--data', type=Path, metavar='FILE',
                     help='experimental: keep the Data volume (photos, settings, documents) in FILE from one run to the next. After a restart the '
                          'applications that are not on the sealed volume (Notes, Clock, those of install-app.py) are missing from the home screen. '
@@ -344,6 +349,10 @@ fitter = ROOT / 'build/qemu-metal/qemu-window.dylib'
 environment = dict(os.environ, DYLD_INSERT_LIBRARIES=str(fitter)) if args.display == 'cocoa' and fitter.exists() else None
 if environment and args.shared_window:
     environment['QEMU_WINDOW_SHARED'] = str(shared_ram)
+    if args.sound == 'mac':
+        environment['QEMU_WINDOW_SOUND'] = '1'
+    if args.microphone == 'mac':
+        environment['QEMU_WINDOW_MICROPHONE'] = '1'
 process = subprocess.Popen([str(part) for part in command], stdout=open(out / 'qemu.log', 'w'), stderr=subprocess.STDOUT, env=environment)
 
 

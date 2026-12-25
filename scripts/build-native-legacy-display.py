@@ -294,6 +294,46 @@ run([llvm/'llvm-objcopy','--remove-section=__DATA,__mod_init_func','--globalize-
      accelerator_obj,accelerator_late])
 require(code(accelerator_obj.read_bytes(),macho(accelerator_obj.read_bytes()))==code(accelerator_late.read_bytes(),macho(accelerator_late.read_bytes())),
         'Owned accelerator instructions unchanged by late init staging')
+# The speaker and the microphone (package/Sound.cpp) of UniXNU's NativeIOA2Audio. Its declaration of the original IOAudio2Device is of
+# iPadOS 27.0.1; the class has the same size and the same 197 functions in 21H461, so only the addresses are taken from here.
+audio=ROOT/'drivers/NativeIOA2Audio';audio_table=0xfffffff005dfc468;audio_code=(0xfffffff004f7b000,0xfffffff004f7f2d4)
+audio_slots=struct.unpack('<198Q',read(audio_table,198*8))
+audio_overrides={0x70:'4freeEv',0xa8:'4initEP12OSDictionary',0x160:'13setPropertiesEP8OSObject',
+    0x288:'15configureReportEP19IOReportChannelListjPvS2_',0x290:'12updateReportEP19IOReportChannelListjPvS2_',0x2b0:'5startEP9IOService',
+    0x2b8:'4stopEP9IOService',0x460:'13newUserClientEP4taskPvjP12OSDictionaryPP12IOUserClient'}
+audio_methods=dict(zip(range(0x540,0x628,8),['K17isIOEngineRunningEv','13startIOEngineEv','12stopIOEngineEv','22startIOEngineWithFlagsEjPy',
+    '21stopIOEngineWithFlagsEjPy','12_ioa2Slot568Eyyyyyy','K17getIOEngineStatusEv','12_ioa2Slot578Ejjj','12_ioa2Slot580Ejj',
+    '12_ioa2Slot588Eyyyyyy','12_ioa2Slot590EP24IOAudio2DeviceUserClient','24registerNotificationPortEP8ipc_portjj',
+    '22sendSingleNotificationEjjjjyy','21sendMultiNotificationEjPK20IOAudio2Notification','19clientMemoryForTypeEjPjPP18IOMemoryDescriptor',
+    '15setControlValueEjjPj','20setMultiControlValueEPjS0_yPy','20moveBlockControlDataEjjj','19requestConfigChangeEjjyy',
+    '18handleConfigChangeEP20IOAudio2Notificationy','12_ioa2Slot5e0EPvy','25requestStreamFormatChangeEjP14IOAudio2Formaty',
+    '15setStreamActiveEjj','12exchangeDataEjjj','20setClientDescriptionEyx','20getIOBufferForStreamEjPjPP18IOMemoryDescriptor',
+    '20getDataExchangeBlockEjPjPP18IOMemoryDescriptor','21getBlockControlBufferEjPjPP18IOMemoryDescriptor','19performConfigChangeEP20IOAudio2Notification']))
+require(audio_slots[197]==0 and [8*i for i in range(168,197) if audio_code[0]<=audio_slots[i]<audio_code[1]]==list(audio_methods),
+        'The original IOAudio2Device: 197 functions, 29 of its own behind those of IOService')
+require([8*i for i in range(168) if audio_code[0]<=audio_slots[i]<audio_code[1]]==[0,8,0x38,*audio_overrides],'Its overrides of IOService')
+audio_bindings={'__ZN'+('K' if n.startswith('K') else '')+'14IOAudio2Device'+n.removeprefix('K'):audio_slots[at//8]
+                for at,n in {**audio_overrides,**audio_methods}.items()}
+audio_bindings|={'__ZN14IOAudio2DeviceC2EPK11OSMetaClass':0xfffffff004f7c88c,'__ZN14IOAudio2DeviceD2Ev':0xfffffff004f7c8cc}
+require(read(0xfffffff004f7c88c,8)==bytes.fromhex('fd7bbfa9fd030091') and
+        read(0xfffffff004f7c898,20)==bytes.fromhex('08740090'+'08a11191'+'080000f9'+'fd7bc1a8'+'c0035fd6'),'Its protected constructor stores that table')
+audio_bindings|={'_native_ioa2_super_'+n:audio_bindings[next(k for k in audio_bindings if k.startswith(p))] for n,p in {
+    'free':'__ZN14IOAudio2Device4freeEv','start':'__ZN14IOAudio2Device5startEP','startIOEngine':'__ZN14IOAudio2Device13startIOEngineEv',
+    'stopIOEngine':'__ZN14IOAudio2Device12stopIOEngineEv','startIOEngineWithFlags':'__ZN14IOAudio2Device22start',
+    'stopIOEngineWithFlags':'__ZN14IOAudio2Device21stopIOE','getIOEngineStatus':'__ZNK14IOAudio2Device17getIOEngineStatusEv'}.items()}
+audio_asm=OUT/'audio-bindings.S'
+audio_asm.write_text(''.join(f'.globl {n}\n.set {n}, {a:#x}\n' for n,a in sorted(audio_bindings.items())))
+run(['xcrun','clang','-target',TRIPLE,'-isysroot',sdk,'-c',audio_asm,'-o',OUT/'audio-bindings.o'])
+run(['xcrun','clang','-target',TRIPLE,'-isysroot',sdk,'-std=c11','-Oz','-mkernel','-fapple-kext','-ffreestanding','-mgeneral-regs-only',
+     '-Wall','-Wextra','-Werror','-I',audio/'include','-c',audio/'src/NativeIOA2Core.c','-o',OUT/'NativeIOA2Core.o'])
+audio_source=audio/'src/NativeIOA2Audio.cpp';audio_obj=OUT/'NativeIOA2Audio.o';audio_late=OUT/'NativeIOA2Audio.late.o'
+sound_source=ROOT/'kits/qemu/Sound.cpp';sound_obj=OUT/'Sound.o'
+for origin,made in ((audio_source,audio_obj),(sound_source,sound_obj)):
+    run([str(origin) if str(arg)==str(source) else str(made) if str(arg)==str(OUT/'LegacyDisplayProbe.o') else arg for arg in cmd]
+        +['-I',str(audio/'include')],cwd=r['directory'])
+run([llvm/'llvm-objcopy','--remove-section=__DATA,__mod_init_func','--globalize-symbol=__GLOBAL__sub_I_NativeIOA2Audio.cpp',audio_obj,audio_late])
+require(code(audio_obj.read_bytes(),macho(audio_obj.read_bytes()))==code(audio_late.read_bytes(),macho(audio_late.read_bytes())),
+        'Audio instructions unchanged by late init staging')
 # The display backend, its probe, the key store and the HID input: sheng's boot process, log, reset, touch panel, CPU
 # frequency and GPU power objects stay out (they drive sheng hardware or need its kit and NativeAdreno).
 archive=OUT/'libNativeLegacyDisplay.late.a';archive.unlink(missing_ok=True)
@@ -325,9 +365,10 @@ require(code((keyevents/'NativeKeyStoreEvents.o').read_bytes(),macho((keyevents/
         code(keyevents_late.read_bytes(),macho(keyevents_late.read_bytes())),'Owned event-service instructions unchanged by late init staging')
 run(['xcrun','ar','rcs',archive,late,OUT/'original-bindings.o',OUT/'LegacyDisplayProbe.o',keystore_obj,keyevents_late,
      hid_obj,touch_obj,virtio_input_obj,virtio_net_late,data_store_obj,battery_late,shared_window_obj,metal_publish_obj,accelerator_late,OUT/'accelerator-bindings.o',
-     hid_devices_late,hid_dir/'NativeHidInput.late.o',hid_dir/'hid-original-bindings.o'])
+     hid_devices_late,hid_dir/'NativeHidInput.late.o',hid_dir/'hid-original-bindings.o',
+     audio_late,sound_obj,OUT/'NativeIOA2Core.o',OUT/'audio-bindings.o'])
 sources=[ROOT/'drivers/GopFramebuffer/NativeLegacyDisplay.cpp',ROOT/'drivers/GopFramebuffer/NativeLegacyRequest.h',source,
-         keystore_source,ROOT/'drivers/AppleKeyStoreState/NativeKeyStoreEvents.cpp',hid_source,touch_source,virtio_input_source,virtio_net_source,data_store_source,battery_source,hid_devices_source,
+         keystore_source,ROOT/'drivers/AppleKeyStoreState/NativeKeyStoreEvents.cpp',hid_source,touch_source,virtio_input_source,virtio_net_source,data_store_source,battery_source,sound_source,audio_source,hid_devices_source,
          shared_window_source,metal_publish_source,accelerator_source,ROOT/'drivers/QemuMetalFrontend/OriginalAcceleratorABI.h',
          ROOT/'drivers/ShengHidInput/NativeHidInput.cpp',ROOT/'scripts/build-sheng-hid-input.py']
 print(run(['python3',ROOT/'scripts/build-arm-driver.py','NativeGOPPresenter'],text=True),end='')
