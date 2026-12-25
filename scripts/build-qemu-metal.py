@@ -428,13 +428,12 @@ def seed():
                 preference.parent.mkdir(parents=True, exist_ok=True)
                 preference.write_bytes(plistlib.dumps(values, fmt=plistlib.FMT_BINARY))
                 os.chmod(preference, 0o644)
-            # FairPlay's daemon cannot run without its kernel extension, and launchd holds a request to it until it does: lockdownd waits,
-            # accountsd waits on lockdownd, and Notes and the widgets on accountsd. Disabled, the service does not exist and they go on.
+            # The jobs that launchd does not start. FairPlay's daemon stays on: its kernel extension is there (board.toml).
             jobs = mount / 'db/com.apple.xpc.launchd/disabled.plist'
             jobs.parent.mkdir(parents=True, exist_ok=True)
             # launchd makes this list itself at its first start (the other three entries), over any there is, unless the marker is there.
             jobs.write_bytes(plistlib.dumps({'com.apple.bootpd': True, 'com.apple.dhcp6d': True, 'com.apple.ftp-proxy-embedded': False,
-                                             'com.apple.fairplayd.A2': True}))
+                                             'com.apple.fairplayd.A2': False}))
             jobs.with_name('disabled.migrated').touch()
             for file in (jobs, jobs.with_name('disabled.migrated')):
                 os.chmod(file, 0o644)

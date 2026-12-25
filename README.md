@@ -254,7 +254,7 @@ Camera switches between the two, zooms and saves photos (JPEG) to Photos. Films 
 | A busy Mac | the guest's CPUs are threads of this Mac and may have to wait. The kernel took that for a deadlock after 0.125 s (`Ticket spinlock timeout`), and the disk driver took the system disk offline after 1 s. `run-qemu.py` gives the locks 10 s (`slto_us`, `tlto_us`), the driver waits 30 s (a VirtioMmioBlock commit that is not in UniXNU yet): 60 pauses of 0.4 s of one CPU at a time pass, where the first few stopped the kernel before |
 | Vnodes | `kern.maxvnodes` 66560 in the device tree; the BCM2837 configuration's 1024 made the kernel kill apps, backboardd and SpringBoard |
 | Setup | skipped (`unixnu build payload --skip-setup`) |
-| FairPlay | its daemon cannot run without the kernel extension, and what asks it waited for ever (lockdownd, accountsd, Notes); the Data seed disables the daemon, and they go on without it |
+| FairPlay | Apple's own extension, unchanged, is in the kernel, and its daemon runs. Apple's server refuses this device in the setup that follows (`signSapSetup`), so the App Store opens without content ("Cannot Connect") and Weather has no data. Nothing here imitates a real iPad's identity |
 | Icons, wallpaper, widgets | drawn as on an iPad, by Core Image, CollectionsPoster and WidgetRenderer on the Mac's GPU. The News and Weather widgets have no data without the internet |
 | System applications | 33 open and stay open; Measure needs motion sensors and Photo Booth OpenGL ES, and both quit |
 | Metal on this Mac's GPU (`--metal`) | composites the whole interface and draws for up to twelve other processes. Measured on an M3 Max at 2732x2048 while a finger swipes through Settings and the home screen: 57 and 59 frames a second in the guest, and the same in the window, each a whole frame. This Mac's CARenderer on the device matches the Mac's own picture (2 of 65536 pixels differ by at most 9) |
@@ -263,7 +263,7 @@ Camera switches between the two, zooms and saves photos (JPEG) to Photos. Films 
 | Network (`--net`) | works; 70 MiB/s from the closed network. With `--net user` iPadOS downloads what it wants for itself (voices, dictionaries, Siri), about a gigabyte in the first minutes |
 | Cameras (`--camera`) | Camera and other applications see a back and a front camera, 1920x1080 at 30 frames a second; photos arrive in Photos; recorded films have no pictures |
 | Memory, disk | the kernel manages 4 GiB. The Data volume has 16 GiB; what the system writes goes to a sparse file on the Mac (`package/DataStore.cpp`), which is removed when QEMU stops. `--data FILE` keeps it (experimental): photos, settings and documents are there after a restart, but the applications that are not on the sealed volume are missing from the home screen |
-| Not there | sound, microphone, Bluetooth, motion sensors, location, video encoding, OpenGL ES, FairPlay |
+| Not there | sound, microphone, Bluetooth, motion sensors, location, video encoding, OpenGL ES |
 | Memory shared with the Mac | `--shared-window 512` under HVF: 20 rounds of 4 MiB each way correct, round trip 0.3-1.4 ms (the kernel polls every 1 ms), the kernel reads and writes 8 MiB in 0.31 ms. Sharing all of the guest's memory instead (a file backing for the 6 GiB) stopped the userland at launchd, spinning, while the Mac wrote the file at about 26 MB/s |
 
 ## License
