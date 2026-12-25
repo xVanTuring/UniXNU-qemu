@@ -68,7 +68,10 @@ def host():
     # The size of QEMU's window (package/QemuWindow), for run-qemu.py --display cocoa.
     run(['xcrun', 'clang', '-fobjc-arc', '-O2', '-Wall', '-Wextra', '-Werror', '-dynamiclib', ROOT / 'kits/qemu/QemuWindow/QemuWindow.m',
          '-framework', 'AppKit', '-framework', 'Metal', '-framework', 'QuartzCore', '-framework', 'AudioToolbox',
-         '-framework', 'AVFoundation', '-framework', 'CoreMedia', '-o', OUT / 'qemu-window.dylib'])
+         '-framework', 'AVFoundation', '-framework', 'CoreMedia', '-framework', 'Hypervisor', '-o', OUT / 'qemu-window.dylib'])
+    # Its sound (Speaker.h) against pauses as on a busy Mac; nothing is played.
+    run(['xcrun', 'clang', '-O2', '-Wall', '-Wextra', '-Werror', ROOT / 'kits/qemu/QemuWindow/SpeakerCheck.c', '-o', OUT / 'speaker-check'])
+    run([OUT / 'speaker-check'])
     return OUT / 'qemu-metal-host'
 
 

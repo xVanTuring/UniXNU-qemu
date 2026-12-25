@@ -14,6 +14,7 @@
 #import <AVFoundation/AVFoundation.h>
 #import <AppKit/AppKit.h>
 #import <AudioToolbox/AudioToolbox.h>
+#import <Hypervisor/Hypervisor.h>
 #import <Metal/Metal.h>
 #import <QuartzCore/QuartzCore.h>
 #import <dlfcn.h>
@@ -23,6 +24,7 @@
 #import <pthread.h>
 #import <stdatomic.h>
 #import <sys/mman.h>
+#include "Speaker.h"
 
 static NSWindow *guestWindow(void) {
     for (NSWindow *window in NSApp.windows)
@@ -465,42 +467,39 @@ static bool handled(NSView *view, SEL selector, NSEvent *event) {
 }
 
 // The guest's sound (package/Sound.cpp): its speaker's ring in the shared window, on this Mac's output, with QEMU_WINDOW_SOUND=1; and with
-// QEMU_WINDOW_MICROPHONE=1 this Mac's microphone in the other ring, only while an application in the guest records. The guest puts frames in
-// every 4 ms, by a clock that is not the Mac's output's: a reserve of 30 ms takes up both, and when it has run out or grown too long the
-// next frames are taken from its middle.
+// QEMU_WINDOW_MICROPHONE=1 this Mac's microphone in the other ring, only while an application in the guest records. Speaker.h keeps the reserve.
 typedef struct {
     uint64_t magic;
     uint32_t playing, recording;
     _Atomic uint64_t written, micWritten, micRead;
     uint32_t volume;
 } Sound;
-enum {kSpeakerFrames = 3072, kMicFrames = 2048, kReserve = 1440};
+enum {kMicFrames = 2048};
 static struct {
     volatile Sound *state;
     const int16_t *speaker;
     int16_t *microphone;
     AudioUnit output;
     AVCaptureSession *input;
-    uint64_t read;
-    bool ready, runs;
+    Speaker out;
+    _Atomic bool runs;
     unsigned idle;
 } sound;
 static OSStatus play(void *context __unused, AudioUnitRenderActionFlags *flags, const AudioTimeStamp *when __unused, UInt32 bus __unused, UInt32 count,
                      AudioBufferList *list) {
-    int16_t *to = list->mBuffers[0].mData;
-    const uint64_t written = atomic_load_explicit(&sound.state->written, memory_order_acquire);
-    uint64_t there = written > sound.read ? written - sound.read : 0;
-    if ((!sound.ready && there >= kReserve) || there > kSpeakerFrames - 512) {
-        sound.read = written - kReserve;
-        there = kReserve;
-        sound.ready = true;
-    }
-    const UInt32 now = sound.ready ? (UInt32)MIN(there, count) : 0;
-    for (UInt32 i = 0; i < now; i++, sound.read++) memcpy(to + 2 * i, sound.speaker + 2 * (sound.read % kSpeakerFrames), 4);
-    memset(to + 2 * now, 0, 4 * (count - now));
-    if (now < count) sound.ready = false;
-    if (!now) *flags |= kAudioUnitRenderAction_OutputIsSilence;
+    if (!speakerRender(&sound.out, list->mBuffers[0].mData, count, sound.state->playing)) *flags |= kAudioUnitRenderAction_OutputIsSilence;
     return noErr;
+}
+// Copies the guest's frames while the output runs: its own ring is over in 64 ms.
+static void *copySpeaker(void *context __unused) {
+    pthread_setname_np("QemuSpeaker");
+    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+    for (;;) {
+        const bool runs = atomic_load_explicit(&sound.runs, memory_order_acquire);
+        if (runs) speakerTake(&sound.out, sound.speaker, atomic_load_explicit(&sound.state->written, memory_order_acquire));
+        usleep(runs ? 3000 : 20000);
+    }
+    return NULL;
 }
 static bool openOutput(void) {
     const AudioComponentDescription wanted = {.componentType = kAudioUnitType_Output, .componentSubType = kAudioUnitSubType_DefaultOutput,
@@ -564,8 +563,9 @@ static void followSound(void) {
         sound.idle = playing ? 0 : sound.idle + 1;
         if (speaker && playing && !sound.runs) {
             if (!sound.output && !openOutput()) return;
-            sound.read = atomic_load(&sound.state->written);
-            sound.ready = false;
+            speakerStart(&sound.out, atomic_load(&sound.state->written));
+            static pthread_t copying;
+            if (!copying && pthread_create(&copying, NULL, copySpeaker, NULL)) return;
             sound.runs = !AudioOutputUnitStart(sound.output);
         } else if (sound.runs && sound.idle > 100) {
             AudioOutputUnitStop(sound.output);
@@ -622,6 +622,16 @@ static void drawHere(void) {
         }
     }];
 }
+
+// The guest's CPUs are threads of QEMU with the priority of any program's, that of a build in the background: on a busy Mac they stood still for
+// up to 174 ms, which is heard and seen. Each thread that makes a CPU gets that of what the user is doing.
+static hv_return_t createCPU(hv_vcpu_t *cpu, hv_vcpu_exit_t **exit, hv_vcpu_config_t config) {
+    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+    return hv_vcpu_create(cpu, exit, config);
+}
+__attribute__((used, section("__DATA,__interpose"))) static const struct {const void *ours, *theirs;} interposed[] = {
+    {(const void *)createCPU, (const void *)hv_vcpu_create},
+};
 
 __attribute__((constructor)) static void loaded(void) {
     unsetenv("DYLD_INSERT_LIBRARIES"); // for this process only

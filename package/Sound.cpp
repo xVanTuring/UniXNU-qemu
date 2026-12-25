@@ -90,18 +90,20 @@ void follow(void *, wait_result_t) {
     uint32_t outEpoch = 0, inEpoch = 0;
     uint64_t played = 0, recorded = 0;
     bool heard = false;                                                     // the microphone's reserve is there
+    uint32_t gap = 0;                                                       // empty frames that tell the Mac of a jump (QemuWindow/Speaker.h)
     for (;; IOSleep(state->playing || state->recording ? 4 : 40)) {
         const bool playing = __atomic_load_n(&sound.speaker_running, __ATOMIC_ACQUIRE), recording = __atomic_load_n(&sound.mic_running, __ATOMIC_ACQUIRE);
         if (playing) {
             if (outEpoch != sound.output_epoch) {outEpoch = sound.output_epoch; played = 0;}
             const uint64_t end = due(sound.speaker_anchor_host);
-            if (end > played + kRing - 512) {native_qemu_sound_skips = native_qemu_sound_skips + 1; played = end - (kRing - 512);}
+            if (end > played + kRing - 512) {native_qemu_sound_skips = native_qemu_sound_skips + 1; played = end - (kRing - 512); gap = 8;}
             const int32_t scale = (int32_t)native_ioa2_volume_q15(sound.speaker_volume);
             uint64_t written = state->written;
             for (; played < end; played++, written++) {
                 int16_t *from = sound.speaker_ring + played % kRing * 2, *to = speaker + written % kSpeakerFrames * 2;
+                const bool empty = gap && gap--;
                 for (unsigned side = 0; side < 2; side++) {
-                    to[side] = (int16_t)(from[side] * scale >> 15);
+                    to[side] = empty ? 0 : (int16_t)(from[side] * scale >> 15);
                     from[side] = 0;                                         // nothing plays twice when CoreAudio is late
                 }
             }
