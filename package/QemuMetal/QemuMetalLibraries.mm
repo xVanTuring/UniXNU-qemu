@@ -350,7 +350,7 @@ RETAINED id surfaceTexture(id self, SEL selector, MTLTextureDescriptor *d, IOSur
     } else {
         QMPlanar request = {};
         request.descriptor = {(uint64_t)d.textureType, (uint64_t)d.pixelFormat, d.width, d.height, d.depth, d.mipmapLevelCount, d.sampleCount,
-                              d.arrayLength, (uint64_t)d.usage, (uint64_t)d.resourceOptions};
+                              d.arrayLength, (uint64_t)d.usage, (uint64_t)d.resourceOptions, 0};
         request.pixelFormat = IOSurfaceGetPixelFormat(surface);
         request.count = planes;
         for (size_t i = 0; i < planes; i++)

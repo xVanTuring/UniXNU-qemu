@@ -284,6 +284,7 @@ iPadOS's own encoders drive a part of an iPad's chip that is not here. VideoTool
 | QEMU's version | tried with 11.1.3 and 11.2.0. The firmware of 11.2 loads the kernel's file into the memory shared with the Mac, so the programs there wait for the guest's kernel (`package/WindowHost.h`) |
 | Sound | the speaker: 48 kHz stereo, a test tone came through whole (3.00 s, no break, each channel its own), 40 ms late. The microphone: a 1000 Hz tone is recorded whole on a Mac with a load of 60; iPadOS's own tuning of an iPad's microphone sets its level. `run-qemu.py` plays the sound on the Mac (`--sound off` does not) and `--microphone mac` gives the guest this Mac's microphone; both are not tried yet, the tests used files (`scripts/qemu-sound.py`) |
 | Video encoding | H.264 and HEVC, by the Mac's encoder. An application's films of 1280x720 (AVAssetWriter, from 4:2:0 and from BGRA, and an export to 960x540) came out with every one of 60 pictures right, at 100 pictures a second or more |
+| Applications of others | the packages that their developers publish: iSH (build 813) runs commands and writes files, PPSSPP 2.0.2, which draws with Metal, shows its menus and settings (no game was run) |
 | Location (`scripts/qemu-location.py`) | places and routes arrive in an application as set, to a millionth of a degree, a point a second; the time zone changed with them |
 | Clock | the Mac's, from QEMU's PL031 (`package/Clock.cpp`), with a network or without |
 | Not there | Bluetooth, motion sensors, OpenGL ES |

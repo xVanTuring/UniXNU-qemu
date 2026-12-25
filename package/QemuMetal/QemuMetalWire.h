@@ -105,7 +105,7 @@ struct QMDeviceInfo {
 struct QMAnswer {uint64_t known, value;};
 struct QMAnswerRequest {char selector[96]; uint64_t argument;};
 struct QMHandleValue {uint64_t handle, value;};
-struct QMTextureDescriptor {uint64_t type, format, width, height, depth, levels, samples, arrayLength, usage, options;};
+struct QMTextureDescriptor {uint64_t type, format, width, height, depth, levels, samples, arrayLength, usage, options, swizzle;};  // swizzle: MTLTextureSwizzleChannels, 0: none
 struct QMTexture {QMTextureDescriptor descriptor;};
 // A linear texture over window bytes: a buffer (offset is the window's) or the shadow of an IOSurface.
 struct QMTextureOnBuffer {QMTextureDescriptor descriptor; uint64_t offset, bytesPerRow, bytesPerImage, surface;};
@@ -113,7 +113,7 @@ struct QMTextureOnBuffer {QMTextureDescriptor descriptor; uint64_t offset, bytes
 // alpha in the other). The window cannot back it: the Mac makes a surface of its own and copies the planes before each use.
 struct QMPlane {uint64_t offset, bytesPerRow, width, height, bytesPerElement;};   // offset in the window
 struct QMPlanar {QMTextureDescriptor descriptor; uint64_t pixelFormat, count; QMPlane planes[4];};   // pixelFormat: the surface's, four characters
-struct QMTextureView {uint64_t texture, format, kind, levels[2], slices[2], whole;};
+struct QMTextureView {uint64_t texture, format, kind, levels[2], slices[2], whole, swizzle;};
 // The texture region (x, y, z, width, height, depth), its level and slice, and the window's staging bytes in rows.
 struct QMTextureBytes {uint64_t texture, region[6], level, slice, offset, bytesPerRow, bytesPerImage, length;};
 struct QMLibrary {uint64_t offset, length;};
@@ -193,6 +193,7 @@ enum QMCommand {
     QC_GENERATE_MIPMAPS,         // uint64_t texture
     QC_IMAGEBLOCK,               // uint64_t width, height: a compute encoder's imageblock (QemuMetalRemote.cpp adds the selector)
     QC_SAMPLER_LOD,              // QCSamplerLod: QC_SAMPLER with a range of levels in place of the sampler's own
+    QC_DEPTH_CLIP,               // uint64_t mode: a render encoder's (QemuMetalRemote.cpp adds the selector)
 };
 struct QCEvent {uint64_t event, value;};
 struct QCFence {uint64_t fence, stages;};
@@ -207,4 +208,4 @@ struct QemuMetalResolve {void *texture; uint64_t level, slice, depthPlane;};
 struct QCRenderPass {QCAttachment colors[8], depth, stencil; uint64_t width, height, arrayLength, samples, visibility;};
 struct QCCopyTexture {uint64_t source, sourceSlice, sourceLevel, sourceOrigin[3], size[3], destination, destinationSlice, destinationLevel,
                       destinationOrigin[3];};
-struct QCBufferTexture {uint64_t buffer, bytesPerRow, bytesPerImage, size[3], texture, slice, level, origin[3];};
+struct QCBufferTexture {uint64_t buffer, bytesPerRow, bytesPerImage, size[3], texture, slice, level, origin[3], options;};    // MTLBlitOption

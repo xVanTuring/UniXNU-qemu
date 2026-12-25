@@ -87,10 +87,17 @@ template <class T> static const T &fields(const std::vector<unsigned char> &in) 
     if (in.size() < sizeof(T)) refuse("short request");
     return *reinterpret_cast<const T *>(in.data());
 }
+// MTLTextureSwizzleChannels as the wire has them, in one word.
+static uint64_t packed(MTLTextureSwizzleChannels c) {return (uint64_t)c.red | (uint64_t)c.green << 8 | (uint64_t)c.blue << 16 | (uint64_t)c.alpha << 24;}
+static MTLTextureSwizzleChannels channels(uint64_t w) {
+    for (unsigned i = 0; i < 4; i++) if ((w >> 8 * i & 0xff) > MTLTextureSwizzleAlpha) refuse("not a swizzle");
+    return MTLTextureSwizzleChannelsMake((MTLTextureSwizzle)(w & 0xff), (MTLTextureSwizzle)(w >> 8 & 0xff), (MTLTextureSwizzle)(w >> 16 & 0xff),
+                                         (MTLTextureSwizzle)(w >> 24 & 0xff));
+}
 static void describe(id<MTLTexture> texture, Out &out) {
     const QMTextureDescriptor d = {(uint64_t)texture.textureType, (uint64_t)texture.pixelFormat, texture.width, texture.height, texture.depth,
                                    texture.mipmapLevelCount, texture.sampleCount, texture.arrayLength, (uint64_t)texture.usage,
-                                   (uint64_t)texture.resourceOptions};
+                                   (uint64_t)texture.resourceOptions, packed(texture.swizzle)};
     out.append(&d, sizeof d);
 }
 static MTLTextureDescriptor *textureDescriptor(const QMTextureDescriptor &w) {
@@ -105,6 +112,7 @@ static MTLTextureDescriptor *textureDescriptor(const QMTextureDescriptor &w) {
     d.arrayLength = std::max<uint64_t>(w.arrayLength, 1);
     d.usage = (MTLTextureUsage)w.usage;
     d.resourceOptions = (MTLResourceOptions)w.options;
+    if (w.swizzle) d.swizzle = channels(w.swizzle);
     return d;
 }
 // Bytes per texel of the uncompressed formats a linear texture or a staged copy uses (0: not known here).
@@ -464,6 +472,10 @@ static void encode(Encoding &e, uint32_t op, const unsigned char *body, uint32_t
         [e.render setTriangleFillMode:(MTLTriangleFillMode)f[2]];
         break;
     }
+    case QC_DEPTH_CLIP:
+        if (!e.render) refuse("depth clip mode outside a render encoder");
+        [e.render setDepthClipMode:(MTLDepthClipMode)take<uint64_t>(body, bytes)];
+        break;
     case QC_STENCIL_REFERENCE: {
         if (!e.render || bytes < 16) refuse("stencil reference outside a render encoder");
         const uint64_t *f = (const uint64_t *)body;
@@ -535,10 +547,10 @@ static void encode(Encoding &e, uint32_t op, const unsigned char *body, uint32_t
         const uint64_t offset = heapOffset(f.buffer, 0);
         if (op == QC_BUFFER_TO_TEXTURE)
             [e.blit copyFromBuffer:gHeap sourceOffset:offset sourceBytesPerRow:f.bytesPerRow sourceBytesPerImage:f.bytesPerImage sourceSize:size
-                         toTexture:texture destinationSlice:f.slice destinationLevel:f.level destinationOrigin:origin];
+                         toTexture:texture destinationSlice:f.slice destinationLevel:f.level destinationOrigin:origin options:(MTLBlitOption)f.options];
         else
             [e.blit copyFromTexture:texture sourceSlice:f.slice sourceLevel:f.level sourceOrigin:origin sourceSize:size toBuffer:gHeap
-                  destinationOffset:offset destinationBytesPerRow:f.bytesPerRow destinationBytesPerImage:f.bytesPerImage];
+                  destinationOffset:offset destinationBytesPerRow:f.bytesPerRow destinationBytesPerImage:f.bytesPerImage options:(MTLBlitOption)f.options];
         break;
     }
     case QC_GENERATE_MIPMAPS:
@@ -693,6 +705,9 @@ static void handle(uint32_t op, const std::vector<unsigned char> &in, Out &out) 
         const QMTextureView &f = fields<QMTextureView>(in);
         id<MTLTexture> parent = object<id<MTLTexture>>(f.texture, "texture");
         id<MTLTexture> view = f.whole ? [parent newTextureViewWithPixelFormat:(MTLPixelFormat)f.format]
+            : f.swizzle ? [parent newTextureViewWithPixelFormat:(MTLPixelFormat)f.format textureType:(MTLTextureType)f.kind
+                                                         levels:NSMakeRange(f.levels[0], f.levels[1]) slices:NSMakeRange(f.slices[0], f.slices[1])
+                                                        swizzle:channels(f.swizzle)]
             : [parent newTextureViewWithPixelFormat:(MTLPixelFormat)f.format textureType:(MTLTextureType)f.kind
                                              levels:NSMakeRange(f.levels[0], f.levels[1]) slices:NSMakeRange(f.slices[0], f.slices[1])];
         out.handle = keep(view, "texture view");

@@ -453,8 +453,12 @@ std::vector<std::string> names(const Reply &reply) {
     return out;
 }
 NmbLibrary *libraryReply(const Reply &reply) {return new NmbLibrary{reply.handle, names(reply)};}
+// The swizzle of the texture or view that this thread is making, 0 for none: the bridge's descriptor has no field for it, so the methods that
+// take a Metal descriptor leave it here (qemu_metal_complete_frontend).
+constexpr uint32_t kIdentitySwizzle = 0x05040302;     // MTLTextureSwizzleChannels {red, green, blue, alpha}
+thread_local uint32_t gSwizzle;
 QMTextureDescriptor wire(const NmbTextureDescriptor *d) {
-    return {d->type, d->format, d->width, d->height, d->depth, d->levels, d->samples, d->array_length, d->usage, d->options};
+    return {d->type, d->format, d->width, d->height, d->depth, d->levels, d->samples, d->array_length, d->usage, d->options, gSwizzle};
 }
 // The window offset of a buffer's bytes at offset.
 uint64_t at(const NmbBuffer *buffer, uint64_t offset) {return buffer ? buffer->offset + offset : QM_NONE;}
@@ -558,11 +562,34 @@ extern "C" long qemu_metal_extern_names(const void *library, char *out, size_t s
     return (long)list.size();
 }
 
-// Selectors the frontend's classes lack, with the answer that holds for every object of this device: no texture here has a swizzle (the
-// bridge's descriptor carries none), memory attribution to another process has no meaning on the Mac's GPU, and the short form of a
+// Selectors the frontend's classes lack, with the answer that holds for every object of this device: memory attribution to another process has no meaning on the Mac's GPU, and the short form of a
 // compute pipeline from a descriptor is the long one without options or reflection.
 namespace {
-uint32_t identitySwizzle(id, SEL) {return 0x05040302u;}   // MTLTextureSwizzleChannels {red, green, blue, alpha}
+uint32_t swizzleOf(id self, SEL) {
+    const NmbTexture *texture = ((NmbTexture * (*)(id, SEL))objc_msgSend)(self, sel_registerName("handle"));
+    return texture && texture->descriptor.swizzle ? (uint32_t)texture->descriptor.swizzle : kIdentitySwizzle;
+}
+// The methods that make a texture from a Metal descriptor, with its swizzle.
+struct Swizzled {
+    explicit Swizzled(uint32_t swizzle) {gSwizzle = swizzle == kIdentitySwizzle ? 0 : swizzle;}
+    ~Swizzled() {gSwizzle = 0;}
+};
+IMP gMakers[5];
+template <int N, class... Rest> id made(id self, SEL selector, id descriptor, Rest... rest) {
+    Swizzled now(descriptor ? ((uint32_t (*)(id, SEL))objc_msgSend)(descriptor, sel_registerName("swizzle")) : 0);
+    return ((id (*)(id, SEL, id, Rest...))gMakers[N])(self, selector, descriptor, rest...);
+}
+template <int N, class... Rest> void withSwizzle(Class cls, const char *selector) {
+    Method method = cls && !gMakers[N] ? class_getInstanceMethod(cls, sel_registerName(selector)) : nullptr;
+    if (method) gMakers[N] = method_setImplementation(method, (IMP)made<N, Rest...>);
+}
+struct Range {unsigned long location, length;};
+struct Channels {uint8_t red, green, blue, alpha;};
+id viewWithSwizzle(id self, SEL, unsigned long format, unsigned long type, Range levels, Range slices, Channels c) {
+    Swizzled now(c.red | (uint32_t)c.green << 8 | (uint32_t)c.blue << 16 | (uint32_t)c.alpha << 24);
+    return ((id (*)(id, SEL, unsigned long, unsigned long, Range, Range))objc_msgSend)(self,
+        sel_registerName("newTextureViewWithPixelFormat:textureType:levels:slices:"), format, type, levels, slices);
+}
 bool notDrawable(id, SEL) {return false;}                 // no texture of this device is a drawable's
 void ignoreProcess(id, SEL, int) {}
 id computeWithDescriptor(id self, SEL, id descriptor, void *error) {
@@ -575,19 +602,63 @@ void imageblock(id self, SEL, unsigned long width, unsigned long height) {
     const uint64_t fields[2] = {width, height};
     if (encoder) emit(encoder->commandBuffer, QC_IMAGEBLOCK, fields, sizeof fields);
 }
+// A render encoder's depth clip mode, in the same way.
+void depthClip(id self, SEL, unsigned long mode) {
+    NmbEncoder *encoder = ((NmbEncoder * (*)(id, SEL))objc_msgSend)(self, sel_registerName("handle"));
+    const uint64_t field = mode;
+    if (encoder) emit(encoder->commandBuffer, QC_DEPTH_CLIP, &field, sizeof field);
+}
+// The copies between a buffer and a texture with options, by which MoltenVK fills every texture. The frontend has those without, and its
+// bridge no field for them: bufferTexture below takes them from here.
+thread_local uint64_t gBlitOptions;
+struct Extent {unsigned long x, y, z;};         // MTLSize, MTLOrigin
+void copyToTexture(id self, SEL, id source, unsigned long offset, unsigned long row, unsigned long image, Extent size, id destination,
+                   unsigned long slice, unsigned long level, Extent origin, unsigned long options) {
+    gBlitOptions = options;
+    ((void (*)(id, SEL, id, unsigned long, unsigned long, unsigned long, Extent, id, unsigned long, unsigned long, Extent))objc_msgSend)(self,
+        sel_registerName("copyFromBuffer:sourceOffset:sourceBytesPerRow:sourceBytesPerImage:sourceSize:toTexture:destinationSlice:destinationLevel:destinationOrigin:"),
+        source, offset, row, image, size, destination, slice, level, origin);
+    gBlitOptions = 0;
+}
+void copyToBuffer(id self, SEL, id source, unsigned long slice, unsigned long level, Extent origin, Extent size, id destination,
+                  unsigned long offset, unsigned long row, unsigned long image, unsigned long options) {
+    gBlitOptions = options;
+    ((void (*)(id, SEL, id, unsigned long, unsigned long, Extent, Extent, id, unsigned long, unsigned long, unsigned long))objc_msgSend)(self,
+        sel_registerName("copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toBuffer:destinationOffset:destinationBytesPerRow:destinationBytesPerImage:"),
+        source, slice, level, origin, size, destination, offset, row, image);
+    gBlitOptions = 0;
+}
 }
 extern "C" void qemu_metal_complete_frontend(void *device) {
     for (const char *name : {"NBTexture", "NBBuffer", "NBHeap"}) {
         Class cls = objc_getClass(name);
         if (!cls) continue;
         if (!strcmp(name, "NBTexture")) {
-            class_addMethod(cls, sel_registerName("swizzle"), (IMP)identitySwizzle, "{?=CCCC}16@0:8");
+            class_addMethod(cls, sel_registerName("swizzle"), (IMP)swizzleOf, "{?=CCCC}16@0:8");
+            class_addMethod(cls, sel_registerName("newTextureViewWithPixelFormat:textureType:levels:slices:swizzle:"), (IMP)viewWithSwizzle,
+                            "@68@0:8Q16Q24{_NSRange=QQ}32{_NSRange=QQ}48{?=CCCC}64");
             class_addMethod(cls, sel_registerName("isDrawable"), (IMP)notDrawable, "B16@0:8");
         }
         class_addMethod(cls, sel_registerName("setResponsibleProcess:"), (IMP)ignoreProcess, "v20@0:8i16");
     }
+    Class owner = device ? object_getClass((id)device) : nullptr, heap = objc_getClass("NBHeap");
+    withSwizzle<0>(owner, "newTextureWithDescriptor:");
+    withSwizzle<1, void *, unsigned long>(owner, "newTextureWithDescriptor:iosurface:plane:");
+    withSwizzle<2>(heap, "newTextureWithDescriptor:");
+    withSwizzle<3, unsigned long>(heap, "newTextureWithDescriptor:offset:");
+    withSwizzle<4, unsigned long, unsigned long>(objc_getClass("NBBuffer"), "newTextureWithDescriptor:offset:bytesPerRow:");
     if (Class encoder = objc_getClass("NBComputeEncoder"))
         class_addMethod(encoder, sel_registerName("setImageblockWidth:height:"), (IMP)imageblock, "v32@0:8Q16Q24");
+    if (Class encoder = objc_getClass("NBRenderEncoder"))
+        class_addMethod(encoder, sel_registerName("setDepthClipMode:"), (IMP)depthClip, "v24@0:8Q16");
+    if (Class encoder = objc_getClass("NBBlitEncoder")) {
+        class_addMethod(encoder, sel_registerName("copyFromBuffer:sourceOffset:sourceBytesPerRow:sourceBytesPerImage:sourceSize:toTexture:"
+                                                  "destinationSlice:destinationLevel:destinationOrigin:options:"),
+                        (IMP)copyToTexture, "v128@0:8@16Q24Q32Q40{?=QQQ}48@72Q80Q88{?=QQQ}96Q120");
+        class_addMethod(encoder, sel_registerName("copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toBuffer:destinationOffset:"
+                                                  "destinationBytesPerRow:destinationBytesPerImage:options:"),
+                        (IMP)copyToBuffer, "v128@0:8@16Q24Q32{?=QQQ}40{?=QQQ}64@88Q96Q104Q112Q120");
+    }
     if (device)
         class_addMethod(object_getClass((id)device), sel_registerName("newComputePipelineStateWithDescriptor:error:"), (IMP)computeWithDescriptor,
                         "@32@0:8@16^@24");
@@ -859,7 +930,7 @@ NmbTexture *nmb_texture_new_linear(NmbBuffer *buffer, const struct NmbTextureDes
 }
 NmbTexture *nmb_texture_new_view(NmbTexture *texture, uint64_t format, uint64_t kind, const uint64_t levels[2], const uint64_t slices[2], bool whole) {
     if (!texture) return refuse<NmbTexture>("no texture");
-    QMTextureView request = {texture->handle, format, kind, {0, 0}, {0, 0}, whole};
+    QMTextureView request = {texture->handle, format, kind, {0, 0}, {0, 0}, whole, gSwizzle};
     if (!whole && levels && slices) {
         memcpy(request.levels, levels, 16);
         memcpy(request.slices, slices, 16);
@@ -1432,7 +1503,7 @@ static bool bufferTexture(NmbEncoder *encoder, uint32_t op, NmbBuffer *buffer, u
     if (!encoder || !buffer || !texture) return fail("no buffer or texture");
     use(encoder->commandBuffer, buffer, op == QC_TEXTURE_TO_BUFFER);
     use(encoder->commandBuffer, texture, op == QC_BUFFER_TO_TEXTURE);
-    QCBufferTexture fields = {at(buffer, offset), bytesPerRow, bytesPerImage, {}, texture->handle, slice, level, {}};
+    QCBufferTexture fields = {at(buffer, offset), bytesPerRow, bytesPerImage, {}, texture->handle, slice, level, {}, gBlitOptions};
     memcpy(fields.size, size, 24);
     memcpy(fields.origin, origin, 24);
     return emit(encoder, op, fields);

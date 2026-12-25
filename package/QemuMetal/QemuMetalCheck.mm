@@ -232,6 +232,116 @@ int main(int argc, char **argv) {
             munmap(memory, 2 * page);
             if (!right) {std::printf("FAIL the bytes of a texture of format %lu\n", (unsigned long)format); return 1;}
         }
+        // The copies with options, there and back: colours, then the depth and the stencil of one texture, each by its option.
+        for (const auto &[format, option, pixel] : std::initializer_list<std::array<NSUInteger, 3>>{
+                 {MTLPixelFormatBGRA8Unorm, MTLBlitOptionNone, 4}, {MTLPixelFormatDepth32Float_Stencil8, MTLBlitOptionDepthFromDepthStencil, 4},
+                 {MTLPixelFormatDepth32Float_Stencil8, MTLBlitOptionStencilFromDepthStencil, 1}}) {
+            const NSUInteger wide = 64, high = 32, row = 256, length = row * high;
+            MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:(MTLPixelFormat)format width:wide height:high mipmapped:NO];
+            d.storageMode = MTLStorageModePrivate;
+            d.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+            id<MTLTexture> texture = [remote newTextureWithDescriptor:d];
+            id<MTLBuffer> there = [remote newBufferWithLength:length options:MTLResourceStorageModeShared], back = [remote newBufferWithLength:length options:MTLResourceStorageModeShared];
+            for (NSUInteger i = 0; there && i < length / 4; i++) {
+                const float depth = (float)i / (float)length;
+                if (option == MTLBlitOptionDepthFromDepthStencil) ((float *)there.contents)[i] = depth;
+                else ((uint32_t *)there.contents)[i] = (uint32_t)i * 2654435761u;
+            }
+            id<MTLCommandBuffer> commandBuffer = [[remote newCommandQueue] commandBuffer];
+            id<MTLBlitCommandEncoder> blit = [commandBuffer blitCommandEncoder];
+            [blit copyFromBuffer:there sourceOffset:0 sourceBytesPerRow:row sourceBytesPerImage:length sourceSize:MTLSizeMake(wide, high, 1) toTexture:texture
+                destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0) options:(MTLBlitOption)option];
+            [blit copyFromTexture:texture sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(wide, high, 1) toBuffer:back
+                destinationOffset:0 destinationBytesPerRow:row destinationBytesPerImage:length options:(MTLBlitOption)option];
+            [blit endEncoding];
+            [commandBuffer commit];
+            [commandBuffer waitUntilCompleted];
+            bool right = texture && there && back && commandBuffer.status == MTLCommandBufferStatusCompleted;
+            for (NSUInteger y = 0; right && y < high; y++) right = !memcmp((char *)there.contents + y * row, (char *)back.contents + y * row, wide * pixel);
+            if (!right) {std::printf("FAIL a copy with options %lu, format %lu\n", (unsigned long)option, (unsigned long)format); return 1;}
+        }
+        // A texture of one channel read as white with that alpha: by the swizzle of its descriptor, on the device, in a heap and over a buffer, and
+        // by that of a view. PPSSPP's text is such a texture.
+        {
+            NSError *error = nil;
+            id<MTLLibrary> library = [remote newLibraryWithSource:@"#include <metal_stdlib>\nusing namespace metal; kernel void see(texture2d<float> t [[texture(0)]],"
+                                                                   " device float4 *out [[buffer(0)]], uint i [[thread_position_in_grid]]) { out[i] = t.read(uint2(i, 0)); }"
+                                                          options:nil error:&error];
+            id<MTLFunction> function = [library newFunctionWithName:@"see"];
+            id<MTLComputePipelineState> pipeline = function ? [remote newComputePipelineStateWithFunction:function error:&error] : nil;
+            const MTLTextureSwizzleChannels white = MTLTextureSwizzleChannelsMake(MTLTextureSwizzleOne, MTLTextureSwizzleOne, MTLTextureSwizzleOne, MTLTextureSwizzleRed);
+            MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR8Unorm width:16 height:1 mipmapped:NO];
+            d.storageMode = MTLStorageModeShared;
+            MTLHeapDescriptor *h = [MTLHeapDescriptor new];
+            h.size = 1 << 20;
+            h.storageMode = MTLStorageModeShared;
+            id<MTLHeap> heap = [remote newHeapWithDescriptor:h];
+            id<MTLBuffer> under = [remote newBufferWithLength:4096 options:MTLResourceStorageModeShared], out = [remote newBufferWithLength:256 options:MTLResourceStorageModeShared];
+            id<MTLTexture> plain = [remote newTextureWithDescriptor:d];
+            d.swizzle = white;
+            NSDictionary<NSString *, id<MTLTexture>> *all = @{
+                @"device": [remote newTextureWithDescriptor:d], @"heap": [heap newTextureWithDescriptor:d], @"buffer": [under newTextureWithDescriptor:d offset:0 bytesPerRow:256],
+                @"view": [plain newTextureViewWithPixelFormat:MTLPixelFormatR8Unorm textureType:MTLTextureType2D levels:NSMakeRange(0, 1) slices:NSMakeRange(0, 1) swizzle:white],
+                @"plain": plain};
+            uint8_t bytes[16];
+            for (unsigned i = 0; i < 16; i++) bytes[i] = (uint8_t)(i * 17);
+            for (NSString *name in all) {
+                id<MTLTexture> texture = all[name];
+                const bool own = texture == plain;
+                [([name isEqual:@"view"] ? plain : texture) replaceRegion:MTLRegionMake2D(0, 0, 16, 1) mipmapLevel:0 withBytes:bytes bytesPerRow:16];
+                id<MTLCommandBuffer> commandBuffer = [[remote newCommandQueue] commandBuffer];
+                id<MTLComputeCommandEncoder> encoder = [commandBuffer computeCommandEncoder];
+                [encoder setComputePipelineState:pipeline];
+                [encoder setTexture:texture atIndex:0];
+                [encoder setBuffer:out offset:0 atIndex:0];
+                [encoder dispatchThreads:MTLSizeMake(16, 1, 1) threadsPerThreadgroup:MTLSizeMake(16, 1, 1)];
+                [encoder endEncoding];
+                [commandBuffer commit];
+                [commandBuffer waitUntilCompleted];
+                bool right = pipeline && texture.swizzle.alpha == (own ? MTLTextureSwizzleAlpha : MTLTextureSwizzleRed);
+                const float *seen = (const float *)out.contents;
+                for (unsigned i = 0; right && i < 16; i++, seen += 4) {
+                    const float value = bytes[i] / 255.0f;
+                    right = own ? fabsf(seen[0] - value) < 0.001f && seen[1] == 0 && seen[3] == 1 : seen[0] == 1 && seen[1] == 1 && seen[2] == 1 && fabsf(seen[3] - value) < 0.001f;
+                }
+                if (!right) {std::printf("FAIL the swizzle of a texture (%s): %s\n", name.UTF8String, error.localizedDescription.UTF8String ?: "wrong values"); return 1;}
+            }
+        }
+        // A triangle behind the far plane: clipped away, or with the mode Clamp drawn.
+        for (const MTLDepthClipMode mode : {MTLDepthClipModeClip, MTLDepthClipModeClamp}) {
+            NSError *error = nil;
+            id<MTLLibrary> library = [remote newLibraryWithSource:@"#include <metal_stdlib>\nusing namespace metal; vertex float4 v(uint i [[vertex_id]])"
+                                                                   " { return float4(i == 1 ? 3 : -1, i == 2 ? 3 : -1, 1.5, 1); } fragment float4 f() { return 1; }"
+                                                          options:nil error:&error];
+            MTLRenderPipelineDescriptor *p = [MTLRenderPipelineDescriptor new];
+            p.vertexFunction = [library newFunctionWithName:@"v"];
+            p.fragmentFunction = [library newFunctionWithName:@"f"];
+            p.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+            id<MTLRenderPipelineState> pipeline = library ? [remote newRenderPipelineStateWithDescriptor:p error:&error] : nil;
+            MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:16 height:16 mipmapped:NO];
+            d.usage = MTLTextureUsageRenderTarget;
+            d.storageMode = MTLStorageModeShared;
+            id<MTLTexture> target = [remote newTextureWithDescriptor:d];
+            MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+            pass.colorAttachments[0].texture = target;
+            pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+            pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+            pass.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1);
+            id<MTLCommandBuffer> commandBuffer = [[remote newCommandQueue] commandBuffer];
+            id<MTLRenderCommandEncoder> encoder = [commandBuffer renderCommandEncoderWithDescriptor:pass];
+            [encoder setRenderPipelineState:pipeline];
+            [encoder setDepthClipMode:mode];
+            [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+            [encoder endEncoding];
+            [commandBuffer commit];
+            [commandBuffer waitUntilCompleted];
+            uint32_t middle = 0;
+            [target getBytes:&middle bytesPerRow:4 fromRegion:MTLRegionMake2D(8, 8, 1, 1) mipmapLevel:0];
+            if (!pipeline || middle != (mode == MTLDepthClipModeClamp ? 0xffffffffu : 0xff000000u)) {
+                std::printf("FAIL depth clip mode %lu: %08x %s\n", (unsigned long)mode, middle, error.localizedDescription.UTF8String ?: "");
+                return 1;
+            }
+        }
         // A query this Mac's device does not answer is refused as unknown, and the host keeps serving.
         uint64_t unknown = 0;
         // The table of limits (QemuMetalGaps.mm) against the Mac device's own, up to the entries newer than the target.
