@@ -37,7 +37,8 @@ extern "C" void qemu_metal_log(const char *format, ...) __attribute__((format(pr
 // the short side the width, as an iPad's panel is upright; this display lies on its side, and the logo came out 1.8 times as wide as high.
 //
 // The clock of the lock screen (CoverSheetKit, in SpringBoard) has its size and place from the iPad's model, which it tells by the height of
-// the upright screen. 1024 points are no iPad's without a home button, and the clock got an unknown device's font over the date.
+// the upright screen. 1024 points are no iPad's without a home button, and the clock got an unknown device's font over the date. SpringBoard
+// loads this plugin only when it draws the wallpaper: for the seconds before, the clock is still laid out as an unknown device's.
 namespace {
 void (*gCollect)(id, SEL);
 void collectDisplayInfo(id window, SEL selector) {

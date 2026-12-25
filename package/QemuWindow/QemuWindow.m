@@ -87,6 +87,21 @@ static NSString *const kShader = @"#include <metal_stdlib>\n"
 _Atomic unsigned long qemu_window_frames, qemu_window_torn; // drawn here, and taken again because a copy had begun; for a test to read
 static __weak NSView *covered;    // QEMU's view while this draws in its place
 
+// The first 64 KiB of the window the guest shares with this Mac (package/SharedWindow.cpp), or NULL.
+static uint8_t *sharedPage(void) {
+    static uint8_t *page;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        const char *window = getenv("QEMU_WINDOW_SHARED");
+        const int file = window ? open(window, O_RDWR) : -1;
+        if (file < 0) return;
+        void *mapped = mmap(NULL, 0x10000, PROT_READ | PROT_WRITE, MAP_SHARED, file, 0);
+        if (mapped != MAP_FAILED) page = mapped;
+        close(file);
+    });
+    return page;
+}
+
 @interface QemuWindowPicture : NSView
 @end
 @implementation QemuWindowPicture {
@@ -113,13 +128,7 @@ static __weak NSView *covered;    // QEMU's view while this draws in its place
     descriptor.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
     if (library) _pipeline = [_device newRenderPipelineStateWithDescriptor:descriptor error:NULL];
     if (!_queue || !_pipeline) return nil;
-    const char *window = getenv("QEMU_WINDOW_SHARED");
-    const int file = window ? open(window, O_RDONLY) : -1;
-    if (file >= 0) {
-        void *page = mmap(NULL, 0x10000, PROT_READ, MAP_SHARED, file, 0);
-        if (page != MAP_FAILED) _count = (const _Atomic uint64_t *)((const uint8_t *)page + 0x8000);
-        close(file);
-    }
+    if (sharedPage()) _count = (const _Atomic uint64_t *)(sharedPage() + 0x8000);
     _metal = [CAMetalLayer layer];
     _metal.device = _device;
     _metal.pixelFormat = MTLPixelFormatBGRA8Unorm;
@@ -271,6 +280,188 @@ static void switched(NSView *view, SEL selector, Image *image) {
     originalSwitch(view, selector, image);
     if (picture) show(view, image);
 }
+// The gestures of the trackpad, and the wheel of a mouse, as fingers on the guest's screen (package/VirtioInput.cpp takes them from a ring in the
+// shared window; QEMU has one pointer only). Scrolling is one finger that drags, as everything on an iPad scrolls with one; with Shift it is two,
+// for a canvas on which one finger draws. Pinching and turning are two fingers, and a double tap with two fingers is one with one. The finger
+// goes where the fingers on the trackpad go, that is, the content moves as it would on this Mac; "Reverse Scrolling" in the View menu turns
+// it round. When the fingers leave the trackpad the finger is lifted, and iPadOS lets the content run on by itself.
+static NSString *const kReverse = @"UniXNUReverseScrolling";
+typedef struct {
+    uint64_t magic, written, read, reserved[5];
+    struct {uint32_t count, reserved; struct {uint16_t id, x, y, reserved;} fingers[5];} ring[64];
+} Fingers;
+enum {kScrolling = 1, kPinching = 2, kTurning = 4};
+
+@interface QemuGestures : NSObject
+@end
+@implementation QemuGestures {
+    __weak NSView *_view;
+    volatile Fingers *_fingers;
+    unsigned _active;            // the gestures under way
+    unsigned _count;             // the fingers on the screen
+    unsigned _wanted;            // and how many this gesture has
+    NSPoint _middle, _pending;   // in points of QEMU's view, y down; what a scroll has moved before its finger comes down
+    CGFloat _apart, _angle;      // two fingers: half the way between them, and the direction
+    NSTimer *_wheel;             // a mouse's wheel has no end: the finger is lifted a moment after its last step
+    NSPoint _toGo;
+}
+- (instancetype)initWithView:(NSView *)view {
+    if (!(self = [super init]) || !sharedPage()) return nil;
+    _view = view;
+    _fingers = (volatile Fingers *)(sharedPage() + 0x9000);
+    return self;
+}
+- (BOOL)ready {return _fingers->magic == 0x31535245474e4946;}
+- (void)send:(unsigned)count {
+    const NSSize size = _view.frame.size;
+    volatile typeof(_fingers->ring[0]) *set = &_fingers->ring[_fingers->written % 64];
+    set->count = count;
+    for (unsigned i = 0; i < count; i++) {
+        const CGFloat side = count == 1 ? 0 : i ? 1 : -1;
+        const CGFloat x = _middle.x + side * _apart * cos(_angle), y = _middle.y + side * _apart * sin(_angle);
+        set->fingers[i].id = i;
+        set->fingers[i].x = lround(MIN(MAX(x / size.width, 0), 1) * 0x7fff);
+        set->fingers[i].y = lround(MIN(MAX(y / size.height, 0), 1) * 0x7fff);
+    }
+    atomic_thread_fence(memory_order_release);
+    _fingers->written = _fingers->written + 1;
+    _count = count;
+}
+- (void)lift {
+    if (_count) [self send:0];
+    _active = 0;
+    [_wheel invalidate];
+    _wheel = nil;
+}
+- (void)startAt:(NSEvent *)event fingers:(unsigned)count {
+    const NSPoint p = [_view.superview convertPoint:event.locationInWindow fromView:nil];
+    const NSRect frame = _view.frame;
+    _middle = NSMakePoint(p.x - frame.origin.x, NSMaxY(frame) - p.y);
+    _apart = 60;
+    _angle = 0;
+    _pending = NSZeroPoint;
+    _wanted = count;
+}
+- (void)moveBy:(NSPoint)by {
+    // The finger comes down with the first real movement: one that rests is a long press to iPadOS.
+    if (!_count) {
+        _pending.x += by.x;
+        _pending.y += by.y;
+        if (hypot(_pending.x, _pending.y) < 4) return;
+        by = _pending;
+        [self send:_wanted];
+    }
+    _middle.x += by.x;
+    _middle.y += by.y;
+    const NSSize size = _view.frame.size;
+    if (_middle.x < 1 || _middle.y < 1 || _middle.x > size.width - 1 || _middle.y > size.height - 1) {
+        // At the edge the finger is lifted and comes down again in the middle of the way it has.
+        [self send:0];
+        _middle = NSMakePoint(by.x ? size.width / 2 : _middle.x, by.y ? size.height / 2 : _middle.y);
+        _middle.x = MIN(MAX(_middle.x, size.width * 0.1), size.width * 0.9);
+        _middle.y = MIN(MAX(_middle.y, size.height * 0.1), size.height * 0.9);
+    }
+    [self send:_wanted];
+}
+- (void)wheelStep:(NSTimer *)timer {
+    const NSPoint step = NSMakePoint(_toGo.x * 0.25, _toGo.y * 0.25);
+    _toGo.x -= step.x;
+    _toGo.y -= step.y;
+    if (hypot(_toGo.x, _toGo.y) > 0.5) {[self moveBy:step]; return;}
+    // Still for a moment, then lifted: the content stays where the wheel has put it.
+    if ([timer.userInfo[@"last"] timeIntervalSinceNow] > -0.12) {if (_count) [self send:_wanted]; return;}
+    [self lift];
+}
+- (void)scroll:(NSEvent *)event {
+    const CGFloat way = [NSUserDefaults.standardUserDefaults boolForKey:kReverse] ? -1 : 1;
+    NSPoint by = NSMakePoint(event.scrollingDeltaX * way, event.scrollingDeltaY * way);
+    const unsigned fingers = event.modifierFlags & NSEventModifierFlagShift ? 2 : 1;
+    if (event.phase == NSEventPhaseNone && event.momentumPhase == NSEventPhaseNone) { // a wheel
+        if (!event.hasPreciseScrollingDeltas) {by.x *= 24; by.y *= 24;}
+        if (!_wheel) {
+            if (_active) return;
+            [self startAt:event fingers:fingers];
+            _active = kScrolling;
+            _toGo = NSZeroPoint;
+            _wheel = [NSTimer timerWithTimeInterval:1.0 / 120 target:self selector:@selector(wheelStep:) userInfo:[NSMutableDictionary dictionary] repeats:YES];
+            [NSRunLoop.mainRunLoop addTimer:_wheel forMode:NSRunLoopCommonModes];
+        }
+        _wheel.userInfo[@"last"] = NSDate.date;
+        _toGo.x += by.x;
+        _toGo.y += by.y;
+        return;
+    }
+    if (event.momentumPhase != NSEventPhaseNone) return; // iPadOS has its own
+    if (event.phase & NSEventPhaseBegan) {
+        [self lift];
+        [self startAt:event fingers:fingers];
+        _active = kScrolling;
+    }
+    if (_active != kScrolling || _wheel) return;
+    if (event.phase & (NSEventPhaseEnded | NSEventPhaseCancelled)) {[self lift]; return;}
+    [self moveBy:by];
+}
+- (void)twoFingers:(NSEvent *)event gesture:(unsigned)gesture {
+    if (event.phase & NSEventPhaseBegan) {
+        if (!(_active & (kPinching | kTurning))) {
+            [self lift];
+            [self startAt:event fingers:2];
+            [self send:2];
+        }
+        _active |= gesture;
+    }
+    if (!(_active & gesture)) return;
+    if (gesture == kPinching) _apart = MIN(MAX(_apart * (1 + event.magnification), 12), _view.frame.size.height * 0.48);
+    else _angle -= event.rotation * M_PI / 180; // counterclockwise there, and y goes down here
+    [self send:2];
+    if (event.phase & (NSEventPhaseEnded | NSEventPhaseCancelled)) {
+        _active &= ~gesture;
+        if (!_active) [self lift];
+    }
+}
+- (void)doubleTap:(NSEvent *)event {
+    [self lift];
+    [self startAt:event fingers:1];
+    for (int i = 0; i < 4; i++)
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, i * 60 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{[self send:i % 2 ? 0 : 1];});
+}
+// Whether the event was one of these.
+- (BOOL)take:(NSEvent *)event {
+    switch (event.type) {
+        case NSEventTypeScrollWheel: case NSEventTypeMagnify: case NSEventTypeRotate: case NSEventTypeSmartMagnify: break;
+        default: return NO;
+    }
+    if (event.window != _view.window || !self.ready) return NO;
+    const NSPoint p = [_view.superview convertPoint:event.locationInWindow fromView:nil];
+    if (!_active && !NSPointInRect(p, _view.frame)) return NO;
+    if (event.type == NSEventTypeScrollWheel) [self scroll:event];
+    else if (event.type == NSEventTypeMagnify) [self twoFingers:event gesture:kPinching];
+    else if (event.type == NSEventTypeRotate) [self twoFingers:event gesture:kTurning];
+    else [self doubleTap:event];
+    return YES;
+}
+- (void)reverse:(NSMenuItem *)item {
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    [defaults setBool:![defaults boolForKey:kReverse] forKey:kReverse];
+    item.state = [defaults boolForKey:kReverse] ? NSControlStateValueOn : NSControlStateValueOff;
+}
+- (void)addMenu {
+    NSMenu *menu = [NSApp.mainMenu itemWithTitle:@"View"].submenu;
+    if (!menu) return;
+    const BOOL chinese = [NSLocale.preferredLanguages.firstObject hasPrefix:@"zh"];
+    NSMenuItem *item = [[NSMenuItem alloc] initWithTitle:chinese ? @"反转滚动方向" : @"Reverse Scrolling" action:@selector(reverse:) keyEquivalent:@""];
+    item.target = self;
+    item.state = [NSUserDefaults.standardUserDefaults boolForKey:kReverse] ? NSControlStateValueOn : NSControlStateValueOff;
+    [menu addItem:NSMenuItem.separatorItem];
+    [menu addItem:item];
+}
+@end
+static QemuGestures *gestures;
+static bool (*originalHandle)(id, SEL, NSEvent *);
+static bool handled(NSView *view, SEL selector, NSEvent *event) {
+    return [gestures take:event] || originalHandle(view, selector, event);
+}
+
 static NSView *viewOfClass(NSView *view, Class class) {
     if ([view isKindOfClass:class]) return view;
     for (NSView *child in view.subviews) {
@@ -305,6 +496,12 @@ static void drawHere(void) {
         NSThread *thread = [[NSThread alloc] initWithTarget:picture selector:@selector(run) object:nil];
         thread.qualityOfService = NSQualityOfServiceUserInteractive;
         [thread start];
+        gestures = [[QemuGestures alloc] initWithView:view];
+        const SEL handle = NSSelectorFromString(@"handleEvent:");
+        if (gestures && [class instancesRespondToSelector:handle]) {
+            originalHandle = (bool (*)(id, SEL, NSEvent *))replace(class, handle, (IMP)handled);
+            [gestures addMenu];
+        }
     }];
 }
 

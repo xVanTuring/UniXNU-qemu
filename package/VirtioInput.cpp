@@ -25,6 +25,7 @@ volatile uint32_t native_virtio_input_devices, native_virtio_input_events, nativ
 void native_virtio_input_probe(void);
 void native_pencil_sample(uint32_t x, uint32_t y, uint32_t pressure, uint32_t altitude, uint32_t azimuth, uint32_t flags);
 bool native_keyboard_key(uint16_t code, bool down);
+void *native_shared_window_page(uint64_t offset, uint64_t bytes);
 }
 
 namespace {
@@ -67,6 +68,59 @@ struct PointerPencil {
         return true;
     }
 } pointerPencil;
+
+// More fingers than the tablet's one: package/QemuWindow makes them of the gestures on the Mac's trackpad and leaves each new set of them in
+// this ring of the shared window. They come beside the tablet's finger, whose identifier is 1.
+constexpr uint64_t kFingers = 0x9000, kFingersMagic = 0x31535245474e4946;   // "FINGERS1"
+struct FingerRing {
+    uint64_t magic;               // guest, once it takes sets
+    uint64_t written;             // host: sets put into the ring
+    uint64_t read;                // guest: sets reported
+    uint64_t reserved[5];
+    struct Set {uint32_t count, reserved; struct {uint16_t id, x, y, reserved;} fingers[5];} ring[64];   // x, y: 0..32767 across the screen
+};
+static_assert(sizeof(FingerRing) == 64 + 64 * 48, "the ring's layout");
+volatile FingerRing *fingerRing;
+struct Finger {int id, x, y;} pointerFinger, gestureFingers[5];
+bool pointerDown;
+unsigned gestureCount;
+
+// Everything that touches the screen now, as one set.
+void publishFingers() {
+    uint32_t seq = native_touch_seq, count = 0;
+    native_touch_seq = seq | 1; __asm__ volatile("dmb ish" ::: "memory");
+    auto add = [&](const Finger &finger) {
+        native_touch_ids[count] = finger.id; native_touch_xs[count] = finger.x; native_touch_ys[count] = finger.y; count++;
+    };
+    if (pointerDown) add(pointerFinger);
+    for (unsigned i = 0; i < gestureCount; i++) add(gestureFingers[i]);
+    native_touch_count = count;
+    __asm__ volatile("dmb ish" ::: "memory"); native_touch_seq = (seq | 1) + 1;
+    native_virtio_input_touches = native_virtio_input_touches + 1;
+    native_touch_published();
+}
+void takeGestures() {
+    if (!fingerRing) {
+        fingerRing = static_cast<volatile FingerRing *>(native_shared_window_page(kFingers, sizeof(FingerRing)));
+        if (!fingerRing) return;
+        fingerRing->read = fingerRing->written;
+        __asm__ volatile("dmb ish" ::: "memory");
+        fingerRing->magic = kFingersMagic;
+    }
+    const uint64_t written = fingerRing->written;
+    __asm__ volatile("dmb ish" ::: "memory");
+    if (written - fingerRing->read > 64) fingerRing->read = written - 1;   // too late for all of them: the newest set is the truth
+    while (fingerRing->read != written) {
+        const volatile FingerRing::Set &set = fingerRing->ring[fingerRing->read % 64];
+        gestureCount = set.count < 5 ? set.count : 5;
+        for (unsigned i = 0; i < gestureCount; i++)
+            gestureFingers[i] = {2 + set.fingers[i].id % 8, (int)((uint32_t)(set.fingers[i].x & 0x7fff) * (kTouchWidth - 1) / 0x7fff),
+                                 (int)((uint32_t)(set.fingers[i].y & 0x7fff) * (kTouchHeight - 1) / 0x7fff)};
+        __asm__ volatile("dmb ish" ::: "memory");
+        fingerRing->read = fingerRing->read + 1;
+        publishFingers();
+    }
+}
 
 struct Device {
     IOMemoryMap *mapping = nullptr;
@@ -130,19 +184,9 @@ struct Device {
         return true;
     }
     void publish() {
-        uint32_t seq = native_touch_seq;
-        native_touch_seq = seq | 1; __asm__ volatile("dmb ish" ::: "memory");
-        if (button) {
-            native_touch_ids[0] = 1;
-            native_touch_xs[0] = (int)((uint64_t)(x > maxX ? maxX : x) * (kTouchWidth - 1) / maxX);
-            native_touch_ys[0] = (int)((uint64_t)(y > maxY ? maxY : y) * (kTouchHeight - 1) / maxY);
-            native_touch_count = 1;
-        } else {
-            native_touch_count = 0;
-        }
-        __asm__ volatile("dmb ish" ::: "memory"); native_touch_seq = (seq | 1) + 1;
-        native_virtio_input_touches = native_virtio_input_touches + 1;
-        native_touch_published();
+        pointerDown = button;
+        pointerFinger = {1, (int)((uint64_t)(x > maxX ? maxX : x) * (kTouchWidth - 1) / maxX), (int)((uint64_t)(y > maxY ? maxY : y) * (kTouchHeight - 1) / maxY)};
+        publishFingers();
     }
     void draw(bool tip) {
         native_pencil_sample((uint32_t)((uint64_t)(x > maxX ? maxX : x) * 0x7fff / maxX), (uint32_t)((uint64_t)(y > maxY ? maxY : y) * 0x7fff / maxY),
@@ -194,6 +238,7 @@ IOTimerEventSource *timer;
 
 void tick(OSObject *, IOTimerEventSource *source) {
     for (unsigned i = 0; i < deviceCount; i++) devices[i].poll();
+    takeGestures();
     source->setTimeoutMS(8);
 }
 }
