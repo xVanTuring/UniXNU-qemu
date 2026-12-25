@@ -31,6 +31,7 @@
 #define DMA_CTL_SELECT    0x08
 #define DMA_CTL_WRITE     0x10
 #define DRM_XRGB8888      0x34325258   // "XR24": blue, green, red, unused in memory, as the GOP's BGR mode
+#define LINE_PIXELS(Width)  (((Width) + 15) & ~15U)   // the kernel's rows are a multiple of 64 bytes
 
 #pragma pack(1)
 typedef struct {
@@ -176,7 +177,7 @@ ConfigureRamfb (
   Config->Flags   = 0;
   Config->Width   = SwapBytes32 (Width);
   Config->Height  = SwapBytes32 (Height);
-  Config->Stride  = SwapBytes32 (Width * 4);
+  Config->Stride  = SwapBytes32 (LINE_PIXELS (Width) * 4);
   Access->Length  = SwapBytes32 (sizeof (*Config));
   Access->Address = SwapBytes64 ((UINT64)(UINTN)Config);
   Access->Control = SwapBytes32 (((UINT32)Selector << 16) | DMA_CTL_SELECT | DMA_CTL_WRITE);
@@ -377,7 +378,7 @@ QemuRamfbEntry (
   }
 
   // Reserved memory: the kernel scans out from it and never takes it for itself.
-  Bytes  = (UINTN)Width * Height * 4;
+  Bytes  = (UINTN)LINE_PIXELS (Width) * Height * 4;
   mFrame = AllocateReservedPages (EFI_SIZE_TO_PAGES (Bytes));
   if (mFrame == NULL) {
     FreePool (Handles);
@@ -396,7 +397,7 @@ QemuRamfbEntry (
   mInfo.HorizontalResolution = Width;
   mInfo.VerticalResolution   = Height;
   mInfo.PixelFormat          = PixelBlueGreenRedReserved8BitPerColor;
-  mInfo.PixelsPerScanLine    = Width;
+  mInfo.PixelsPerScanLine    = LINE_PIXELS (Width);
 
   // QEMU now scans out from mFrame; every GOP describes and draws it from here on.
   for (Index = 0; Index < Count; Index++) {

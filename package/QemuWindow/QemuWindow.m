@@ -232,7 +232,29 @@ static __weak NSView *covered;    // QEMU's view while this draws in its place
 @end
 static QemuWindowPicture *picture;
 
-// QEMU's own painting, not needed while its view is covered.
+// QEMU's view. What it paints Core Animation draws later, much later while the view is covered, and QEMU paints from the memory of an image it
+// may have freed by then: it crashed when the guest changed its screen's size and when the user moved the window. So this paints for it, from
+// a copy, and nothing while the view is covered.
+static Ivar shownImage;
+static Image *imageOf(NSView *view) {return *(Image **)((uint8_t *)(__bridge void *)view + ivar_getOffset(shownImage));}
+static void paint(NSView *view, __unused SEL selector, NSRect rect) {
+    CGContextRef context = NSGraphicsContext.currentContext.CGContext;
+    CGContextSetRGBFillColor(context, 0, 0, 0, 1);
+    CGContextFillRect(context, rect);
+    Image *image = imageOf(view);
+    if (view == covered || !image || (pixman.format(image) != kXRGB && pixman.format(image) != kARGB)) return;
+    const size_t width = pixman.width(image), height = pixman.height(image), row = pixman.stride(image);
+    CFDataRef copy = CFDataCreate(NULL, pixman.data(image), row * height);
+    CGDataProviderRef provider = CGDataProviderCreateWithCFData(copy);
+    CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    CGImageRef picture = CGImageCreate(width, height, 8, 32, row, space, kCGBitmapByteOrder32Little | kCGImageAlphaNoneSkipFirst, provider, NULL,
+                                       false, kCGRenderingIntentDefault);
+    CGContextDrawImage(context, view.bounds, picture);
+    CGImageRelease(picture);
+    CGColorSpaceRelease(space);
+    CGDataProviderRelease(provider);
+    CFRelease(copy);
+}
 static void (*originalDirty)(id, SEL, NSRect);
 static void dirty(NSView *view, SEL selector, NSRect rect) {
     if (view != covered) originalDirty(view, selector, rect);
@@ -245,15 +267,7 @@ static void show(NSView *view, Image *image) {
     covered = taken ? view : nil;
     if (!taken) view.needsDisplay = YES;
 }
-static Ivar shownImage;
-static Image *imageOf(NSView *view) {return *(Image **)((uint8_t *)(__bridge void *)view + ivar_getOffset(shownImage));}
 static void switched(NSView *view, SEL selector, Image *image) {
-    // What QEMU painted, Core Animation draws later, from the memory of an image that QEMU lets go here: it crashed. Keep it a while.
-    Image *old = imageOf(view);
-    if (old) {
-        pixman.ref(old);
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{pixman.unref(old);});
-    }
     originalSwitch(view, selector, image);
     if (picture) show(view, image);
 }
@@ -276,6 +290,7 @@ static void drawHere(void) {
     shownImage = class ? class_getInstanceVariable(class, "pixman_image") : NULL;
     const SEL switchSurface = NSSelectorFromString(@"switchSurface:");
     if (!shownImage || ![class instancesRespondToSelector:switchSurface] || !findPixman()) return;
+    replace(class, @selector(drawRect:), (IMP)paint);
     originalSwitch = (void (*)(id, SEL, Image *))replace(class, switchSurface, (IMP)switched);
     if (getenv("QEMU_WINDOW_PLAIN")) return;
     [NSTimer scheduledTimerWithTimeInterval:0.05 repeats:YES block:^(NSTimer *timer) {

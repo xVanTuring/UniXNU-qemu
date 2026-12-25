@@ -564,6 +564,12 @@ void native_legacy_display_late_probe(void) {
                         nub->setName("gop-display",gIODTPlane);dtAttached=nub->attachToParent(displayTreeParent,gIODTPlane);
                     }
                     OSSafeReleaseNULL(data);native_legacy_dt_attached=dtAttached;
+                    // The pixels to an inch of the iPad this guest is (264 at two pixels to a point): with the size it tells MobileGestalt
+                    // the class of the screen (main-screen-class).
+                    unsigned scale=1;PE_parse_boot_argn("offline-legacy-unit-scale",&scale,sizeof(scale));
+                    const uint32_t pitch=132*scale;OSData *inch=OSData::withBytes(&pitch,sizeof(pitch));
+                    if(inch)nub->setProperty("dot-pitch",inch);
+                    OSSafeReleaseNULL(inch);
                 }
                 if(phase==3) {
                     IOService *presenter=native_gop_presenter_create();bool presenterAttached=false;

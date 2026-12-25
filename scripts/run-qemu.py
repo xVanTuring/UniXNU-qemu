@@ -40,10 +40,10 @@ parser.add_argument('--native-user', action='store_true',
 parser.add_argument('--os-root', action='store_true',
                     help='attach the OS disk image of the IPSW read-only as a VirtIO block device, the root of a kernel '
                          'built with qemu_root_defconfig (scripts/build-os-root.py)')
-parser.add_argument('--screen', default='2736x2048',
+parser.add_argument('--screen', default='2732x2048',
                     help='the size of QEMU\'s frame buffer (package/QemuRamfbPkg sets it before the menu), or "firmware" for '
-                         'the 800x600 of QEMU\'s firmware. The width must be a multiple of 16 (rows of a multiple of 64 bytes): '
-                         '2736x2048 is the nearest such size to the 2732x2048 of the 12.9-inch iPad Pro this guest is')
+                         'the 800x600 of QEMU\'s firmware. The default is that of the 12.9-inch iPad Pro this guest is, which iPadOS '
+                         'lays the lock screen and the home screen out for; 1440x1080 costs less and has no wallpaper')
 parser.add_argument('--scale', type=int, choices=(1, 2), default=None,
                     help='pixels to a point. Default: 2 for a screen 2000 pixels wide or more, as that iPad has (its wallpapers exist '
                          'for 2 only), else 1')
