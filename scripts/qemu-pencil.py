@@ -25,6 +25,8 @@ import sys
 import time
 from pathlib import Path
 
+from qemu_run import run_directory
+
 ROOT = Path(__file__).resolve().parents[1]
 # The mailbox of HidDevices.cpp: magic, written, read, stage, reports, refused, events, untilted; the ring after 256 bytes.
 MAILBOX, RING, SAMPLES, MAGIC = 0x1000, 0x1100, 1024, 0x314c49434e455051
@@ -38,7 +40,7 @@ parser.add_argument('--gap', type=float, default=0.25, help='seconds between two
 parser.add_argument('--status', action='store_true', help='only print the driver\'s counters')
 parser.add_argument('strokes', nargs='*')
 args = parser.parse_args()
-run = args.run or max((ROOT.parent / 'run').iterdir())
+run = run_directory(args.run)
 size = re.search(r'ramfb-size,string=(\d+)x(\d+)', (run / 'command.txt').read_text())
 scale = int((re.search(r'unit-scale=(\d)', (run / 'esp/EFI/UniXNU/unixnu.toml').read_text()) or [0, 1])[1])
 width, height = int(size[1]) / scale, int(size[2]) / scale

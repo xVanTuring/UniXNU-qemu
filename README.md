@@ -36,6 +36,8 @@ What is done, what is not and what comes next is in [PROGRESS.md](PROGRESS.md) (
 | `package/Camera`, `scripts/qemu-camera.py`, `package/CameraTest` | The cameras (see [Cameras](#cameras)): the camera extension in the guest, `CameraPlugin.m` which makes its two cameras the iPad's own, the program that supplies the pictures on this Mac, and a test application |
 | `package/VirtioNet.cpp`, `scripts/guest-page.py` | The network card (see [Network](#network)) as en0, and the page that answers on the closed network: what WebKit draws, transfer speed, `/layers`, `/cores` |
 | `scripts/install-app.py` | Installs applications into the running guest (see [Applications from the Mac](#applications-from-the-mac)) |
+| `package/Battery.cpp`, `scripts/qemu-battery.py` | A battery, full and plugged in; the script sets another level (`qemu-battery.py 15 --unplugged`), to try applications with little left |
+| `scripts/qemu_run.py` | How the tools find the running guest, from this repository as well as from the build tree |
 | `package/DataStore.cpp` | Where the Data volume keeps its changes: a writable VirtIO disk, a file on the Mac, as the store of UniXNU's RamBlock |
 | `package/GuestAgent`, `scripts/guest-agent.py` | A development helper in the guest, reached over the closed network (`--agent`): the system's log, files, preferences, crash reports, applications, device capabilities |
 | `package/QemuRamfbPkg`, `scripts/build-qemu-ramfb-efi.py` | A UEFI driver that `run-qemu.py` loads before DarwinBoot: it switches ramfb to the size of the fw_cfg item `opt/org.unixnu/ramfb-size` and makes it the only mode of every GOP instance, so UniXNU, DarwinBoot and the kernel use it. The firmware's ramfb driver offers 640x480, 800x600 and 1024x768 only |
@@ -261,7 +263,7 @@ Camera switches between the two, zooms and saves photos (JPEG) to Photos. Films 
 | Network (`--net`) | works; 70 MiB/s from the closed network. With `--net user` iPadOS downloads what it wants for itself (voices, dictionaries, Siri), about a gigabyte in the first minutes |
 | Cameras (`--camera`) | Camera and other applications see a back and a front camera, 1920x1080 at 30 frames a second; photos arrive in Photos; recorded films have no pictures |
 | Memory, disk | the kernel manages 4 GiB. The Data volume has 16 GiB; what the system writes goes to a sparse file on the Mac (`package/DataStore.cpp`), which is removed when QEMU stops. `--data FILE` keeps it (experimental): photos, settings and documents are there after a restart, but the applications that are not on the sealed volume are missing from the home screen |
-| Not there | sound, microphone, Bluetooth, motion sensors, location, video encoding, OpenGL ES, FairPlay; the battery shows as nearly empty |
+| Not there | sound, microphone, Bluetooth, motion sensors, location, video encoding, OpenGL ES, FairPlay |
 | Memory shared with the Mac | `--shared-window 512` under HVF: 20 rounds of 4 MiB each way correct, round trip 0.3-1.4 ms (the kernel polls every 1 ms), the kernel reads and writes 8 MiB in 0.31 ms. Sharing all of the guest's memory instead (a file backing for the 6 GiB) stopped the userland at launchd, spinning, while the Mac wrote the file at about 26 MB/s |
 
 ## License

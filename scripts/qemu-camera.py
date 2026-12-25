@@ -12,14 +12,15 @@ import os
 import sys
 from pathlib import Path
 
+from qemu_run import run_directory
+
 ROOT = Path(__file__).resolve().parents[1]
-WORK = ROOT.parent
 parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
 parser.add_argument('--run', type=Path, help='the guest\'s RUN_DIR; default: the newest')
 parser.add_argument('back')
 parser.add_argument('front', nargs='?', default='-')
 args = parser.parse_args()
-run = args.run or max((WORK / 'run').glob('2*'), default=None)
+run = run_directory(args.run)
 window = run and run / 'shared.bin'
 host = ROOT / 'build/qemu-metal/qemu-camera-host'
 if not window or not window.is_file():

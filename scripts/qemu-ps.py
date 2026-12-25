@@ -25,8 +25,9 @@ import socket
 import subprocess
 import time
 
+from qemu_run import run_directory
+
 ROOT = Path(__file__).resolve().parents[1]
-WORK = ROOT.parent
 LIST, PID, STAT, COMM = 0, 96, 100, 1468          # p_list.le_next, p_pid, p_stat, p_comm
 STATES = {1: 'idle', 2: 'run', 3: 'stop', 4: 'zombie', 5: 'reaped'}
 TCR = 0x22a51a251a                                  # the kernel's translation control: 4 KiB granules, 38-bit halves
@@ -40,7 +41,8 @@ parser.add_argument('--threads', type=Path, metavar='FILE',
 parser.add_argument('--process', action='append', default=[], metavar='NAME',
                     help='with --threads: these processes instead of the UI processes (at most 16)')
 args = parser.parse_args()
-run = args.run or max((WORK / 'run').iterdir())
+run = run_directory(args.run)
+WORK = run.parents[1]     # out/qemu, where the kernel of this guest is
 match = re.search(r'-qmp unix:([^,]+),', (run / 'command.txt').read_text())
 if not match:
     raise SystemExit(f'no QMP socket in {run}/command.txt')

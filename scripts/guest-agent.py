@@ -18,10 +18,13 @@ import argparse
 import base64
 import json
 import os
+import select
 import socket
 import sys
 import time
 from pathlib import Path
+
+from qemu_run import run_directory
 
 ROOT = Path(__file__).resolve().parents[1]
 parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -32,7 +35,7 @@ parser.add_argument('--debug', action='store_true', help='log: the messages of l
 parser.add_argument('op', choices=('log', 'ls', 'get', 'put', 'push', 'remove', 'volume', 'database', 'extensions', 'signal', 'preference', 'services', 'gestalt', 'encoders', 'crashes', 'apps', 'open', 'record', 'refresh', 'register', 'unregister', 'terminate'))
 parser.add_argument('arguments', nargs='*')
 args = parser.parse_args()
-run = args.run or max((ROOT.parent / 'run').iterdir())
+run = run_directory(args.run)
 connection = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
 connection.connect(str(run / 'agent.sock'))
 held = b''
@@ -56,8 +59,26 @@ def line(deadline):
     return json.loads(first)
 
 
+def send(data):
+    """Send while taking what the guest sends: QEMU stands still, and the guest with it, until its lines to this socket are read."""
+    global held
+    left = memoryview(data)
+    connection.setblocking(False)
+    while left:
+        readable, writable, _ = select.select([connection], [connection], [], 30)
+        if not readable and not writable:
+            sys.exit('the guest does not take the request')
+        if readable:
+            came = connection.recv(1 << 20)
+            if not came:
+                sys.exit('the guest is gone')
+            held += came
+        if writable:
+            left = left[connection.send(left):]
+
+
 def ask(op, **fields):
-    connection.sendall(json.dumps(dict(op=op, **fields)).encode() + b'\n')
+    send(json.dumps(dict(op=op, **fields)).encode() + b'\n')
     deadline = time.time() + 30
     while reply := line(deadline):
         # Log lines of an earlier caller and the greeting are not answers.
@@ -71,7 +92,7 @@ def ask(op, **fields):
 given = args.arguments
 try:
     if args.op == 'log':
-        ask('log', match=args.match, debug=args.debug)
+        ask('log', match=args.match, debug=args.debug, seconds=args.seconds)
         end = time.time() + args.seconds
         while reply := line(end):
             if 'log' in reply:

@@ -31,6 +31,8 @@ import time
 import zipfile
 from pathlib import Path
 
+from qemu_run import run_directory
+
 ROOT = Path(__file__).resolve().parents[1]
 PLACE = '/private/var/ngpu/applications'          # shown in /Applications (zzyd-native-applications-union.patch)
 BOX, MAGIC, HASHES = 0xa000, 0x3154535552545145, 128   # package/SharedWindow.cpp
@@ -43,8 +45,8 @@ parser.add_argument('--remove', action='store_true')
 parser.add_argument('--list', action='store_true')
 parser.add_argument('items', nargs='*')
 args = parser.parse_args()
-run = args.run or max((ROOT.parent / 'run').glob('2*'), default=None)
-if not run or not (run / 'shared.bin').is_file():
+run = run_directory(args.run)
+if not (run / 'shared.bin').is_file():
     sys.exit('no guest is running (run-qemu.py --metal --agent)')
 
 

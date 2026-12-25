@@ -17,8 +17,9 @@ import sys
 import time
 from pathlib import Path
 
+from qemu_run import run_directory
+
 ROOT = Path(__file__).resolve().parents[1]
-WORK = ROOT.parent
 GUEST_MAGIC = 0x314e495753584e55          # "UNXSWIN1", package/SharedWindow.cpp
 BLOCKS = 1 << 20
 MAILBOX = struct.Struct('<QIIQQQQQQ')       # magic, mode, ticks, request, answered, length, sum, seed, busy
@@ -30,7 +31,7 @@ parser.add_argument('--rounds', type=int, default=20)
 parser.add_argument('--length', type=int, default=4 << 20, help='bytes in each block (default 4 MiB)')
 parser.add_argument('--wait', type=float, default=600, help='seconds to wait for the kernel\'s mailbox')
 args = parser.parse_args()
-run = args.run or max((WORK / 'run').iterdir())
+run = run_directory(args.run)
 if args.length % 8:
     raise SystemExit('--length must be a multiple of 8')
 with (run / 'shared.bin').open('r+b') as handle, mmap.mmap(handle.fileno(), 0) as window:

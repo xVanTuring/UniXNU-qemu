@@ -65,15 +65,26 @@ static NSString *field(id event, const char *name) {
 static void deliver(id event) {
     NSString *process = field(event, "process"), *subsystem = field(event, "subsystem"), *text = field(event, "composedMessage");
     if (!process.length && !text.length) text = [event description] ?: @"";
-    NSString *match = gMatch;
+    NSString *match;
+    @synchronized([NSBundle class]) {match = gMatch;}
     if (!match) return;
     if (match.length && ![process containsString:match] && ![subsystem containsString:match] && ![text containsString:match]) return;
     answer(@{@"log": text, @"process": process, @"subsystem": subsystem, @"category": field(event, "category"),
              @"pid": @(((int (*)(id, SEL))objc_msgSend)(event, sel_registerName("processIdentifier"))),
              @"type": @(((unsigned long long (*)(id, SEL))objc_msgSend)(event, sel_registerName("logType")))});
 }
-static void startLog(NSString *match, BOOL debug) {
-    gMatch = match;
+// The log ends with the time its caller asked for, with the next request or with the connection, whichever is first. Lines that nobody
+// reads would fill the socket on the Mac, and QEMU waits for room there with the whole guest.
+static unsigned gLog;
+static void endLog(void) {
+    @synchronized([NSBundle class]) {gMatch = nil; gLog++;}
+}
+static void startLog(NSString *match, BOOL debug, double seconds) {
+    unsigned number;
+    @synchronized([NSBundle class]) {gMatch = match; number = ++gLog;}
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(seconds * NSEC_PER_SEC)), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        @synchronized([NSBundle class]) {if (gLog == number) gMatch = nil;}
+    });
     if (gStream) {answer(@{@"ok": @YES}); return;}
     dlopen("/System/Library/PrivateFrameworks/LoggingSupport.framework/LoggingSupport", RTLD_NOW);
     id store = call(NSClassFromString(@"OSLogEventLiveStore"), "liveLocalStore");
@@ -83,7 +94,7 @@ static void startLog(NSString *match, BOOL debug) {
         id stream = ((id (*)(id, SEL, id))objc_msgSend)([NSClassFromString(@"OSLogEventLiveStream") alloc], sel_registerName("initWithLiveSource:"), source);
         ((void (*)(id, SEL, id))objc_msgSend)(stream, sel_registerName("setEventHandler:"), ^(id event) {@autoreleasepool {deliver(event);}});
         ((void (*)(id, SEL, id))objc_msgSend)(stream, sel_registerName("setInvalidationHandler:"), ^(id unused, unsigned long long why, id position) {
-            answer(@{@"error": [NSString stringWithFormat:@"the log stream ended (%llu)", why]});
+            if (gMatch) answer(@{@"error": [NSString stringWithFormat:@"the log stream ended (%llu)", why]});
             gStream = nil;
         });
         // OSActivityStreamFlags: 0x100 the messages of level Info, 0x20 those of level Debug, which the processes otherwise never send.
@@ -160,6 +171,10 @@ static NSDictionary *serve(NSDictionary *request) {
             if (entitlements) all[@"Entitlements"] = entitlements;
             return (NSDictionary *)all;
         };
+        // For a moment after its files came, /Applications can show an application as it was before: not there, or the old one.
+        NSString *under = [@"/private/var/ngpu/applications" stringByAppendingPathComponent:path.lastPathComponent];
+        NSData *(^list)(NSString *) = ^(NSString *place) {return [NSData dataWithContentsOfFile:[place stringByAppendingPathComponent:@"Info.plist"]];};
+        for (int i = 0; i < 50 && list(under) && ![list(path) isEqual:list(under)]; i++) usleep(100000);
         NSMutableDictionary *application = [describe(path, @"System") mutableCopy];
         if (!application) return @{@"error": @"no application there"};
         NSMutableDictionary *extensions = [NSMutableDictionary dictionary];
@@ -418,15 +433,19 @@ int main(int argc, char **argv) {
                                                                         options:0 error:nil];
                 [held replaceBytesInRange:NSMakeRange(0, (NSUInteger)(end - start) + 1) withBytes:NULL length:0];
                 if (![request isKindOfClass:[NSDictionary class]]) {answer(@{@"error": @"not a request"}); continue;}
-                if ([request[@"op"] isEqual:@"log"]) startLog(request[@"match"] ?: @"", [request[@"debug"] boolValue]);
-                else @try {
+                if ([request[@"op"] isEqual:@"log"]) {
+                    startLog(request[@"match"] ?: @"", [request[@"debug"] boolValue], [request[@"seconds"] ?: @20 doubleValue]);
+                    continue;
+                }
+                endLog();
+                @try {
                     answer(serve(request));
                 } @catch (NSException *exception) {
                     answer(@{@"error": exception.description});
                 }
             }
         }
-        gMatch = nil;
+        endLog();
         close(s);
     }
 }

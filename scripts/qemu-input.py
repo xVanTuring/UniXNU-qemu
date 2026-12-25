@@ -24,14 +24,15 @@ import sys
 import time
 from pathlib import Path
 
+from qemu_run import run_directory
+
 ROOT = Path(__file__).resolve().parents[1]
-WORK = ROOT.parent
 
 parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
 parser.add_argument('--run', type=Path, help='run directory (default: the newest)')
 parser.add_argument('steps', nargs='+')
 args = parser.parse_args()
-run = args.run or max((WORK / 'run').iterdir())
+run = run_directory(args.run)
 command = (run / 'command.txt').read_text()
 path = re.search(r'-qmp unix:([^,\s]+)', command)[1]
 size = re.search(r'ramfb-size,string=(\d+)x(\d+)', command)

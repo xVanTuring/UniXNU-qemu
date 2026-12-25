@@ -10,11 +10,13 @@ import sys
 import time
 from pathlib import Path
 
+from qemu_run import run_directory
+
 ROOT = Path(__file__).resolve().parents[1]
 parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
 parser.add_argument('--run', type=Path, help='run directory (default: the newest)')
 args = parser.parse_args()
-run = ['--run', str(args.run or max((ROOT.parent / 'run').iterdir()))]
+run = ['--run', str(run_directory(args.run))]
 APPLICATION, FULL = 'tech.xvanturing.penciltest', 1000 / 120   # UIKit's maximumPossibleForce for a pencil
 # (x1, y1, x2, y2), force, altitude, azimuth from:to, seconds
 STROKES = [((100, 300, 700, 300), (0.05, 1), (90, 90), (0, 0), 1), ((100, 400, 700, 400), (0.5, 0.5), (90, 10), (45, 45), 1),

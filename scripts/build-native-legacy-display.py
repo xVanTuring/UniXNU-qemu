@@ -243,16 +243,23 @@ run([str(touch_source) if str(arg)==str(source) else str(touch_obj) if str(arg)=
 virtio_input_source=ROOT/'kits/qemu/VirtioInput.cpp'
 virtio_input_obj=OUT/'VirtioInput.o'
 run([str(virtio_input_source) if str(arg)==str(source) else str(virtio_input_obj) if str(arg)==str(OUT/'LegacyDisplayProbe.o') else arg for arg in cmd],cwd=r['directory'])
-# The network card's registry classes are staged like the accelerator's: VirtioNet.cpp runs their initializer when it publishes them.
 # Where the Data volume keeps its changes (package/DataStore.cpp): functions only, no class.
 data_store_source=ROOT/'kits/qemu/DataStore.cpp';data_store_obj=OUT/'DataStore.o'
 run([str(data_store_source) if str(arg)==str(source) else str(data_store_obj) if str(arg)==str(OUT/'LegacyDisplayProbe.o') else arg for arg in cmd],cwd=r['directory'])
+# The network card's registry classes are staged like the accelerator's: VirtioNet.cpp runs their initializer when it publishes them.
 virtio_net_source=ROOT/'kits/qemu/VirtioNet.cpp'
 virtio_net_obj=OUT/'VirtioNet.o';virtio_net_late=OUT/'VirtioNet.late.o'
 run([str(virtio_net_source) if str(arg)==str(source) else str(virtio_net_obj) if str(arg)==str(OUT/'LegacyDisplayProbe.o') else arg for arg in cmd],cwd=r['directory'])
 run([llvm/'llvm-objcopy','--remove-section=__DATA,__mod_init_func','--globalize-symbol=__GLOBAL__sub_I_VirtioNet.cpp',virtio_net_obj,virtio_net_late])
 require(code(virtio_net_obj.read_bytes(),macho(virtio_net_obj.read_bytes()))==code(virtio_net_late.read_bytes(),macho(virtio_net_late.read_bytes())),
         'Owned network instructions unchanged by late init staging')
+# The battery (package/Battery.cpp), its class staged in the same way.
+battery_source=ROOT/'kits/qemu/Battery.cpp'
+battery_obj=OUT/'Battery.o';battery_late=OUT/'Battery.late.o'
+run([str(battery_source) if str(arg)==str(source) else str(battery_obj) if str(arg)==str(OUT/'LegacyDisplayProbe.o') else arg for arg in cmd],cwd=r['directory'])
+run([llvm/'llvm-objcopy','--remove-section=__DATA,__mod_init_func','--globalize-symbol=__GLOBAL__sub_I_Battery.cpp',battery_obj,battery_late])
+require(code(battery_obj.read_bytes(),macho(battery_obj.read_bytes()))==code(battery_late.read_bytes(),macho(battery_late.read_bytes())),
+        'Owned battery instructions unchanged by late init staging')
 shared_window_source=ROOT/'kits/qemu/SharedWindow.cpp'
 shared_window_obj=OUT/'SharedWindow.o'
 run([str(shared_window_source) if str(arg)==str(source) else str(shared_window_obj) if str(arg)==str(OUT/'LegacyDisplayProbe.o') else arg for arg in cmd],cwd=r['directory'])
@@ -317,10 +324,10 @@ run([llvm/'llvm-objcopy','--remove-section=__DATA,__mod_init_func',
 require(code((keyevents/'NativeKeyStoreEvents.o').read_bytes(),macho((keyevents/'NativeKeyStoreEvents.o').read_bytes()))==
         code(keyevents_late.read_bytes(),macho(keyevents_late.read_bytes())),'Owned event-service instructions unchanged by late init staging')
 run(['xcrun','ar','rcs',archive,late,OUT/'original-bindings.o',OUT/'LegacyDisplayProbe.o',keystore_obj,keyevents_late,
-     hid_obj,touch_obj,virtio_input_obj,virtio_net_late,data_store_obj,shared_window_obj,metal_publish_obj,accelerator_late,OUT/'accelerator-bindings.o',
+     hid_obj,touch_obj,virtio_input_obj,virtio_net_late,data_store_obj,battery_late,shared_window_obj,metal_publish_obj,accelerator_late,OUT/'accelerator-bindings.o',
      hid_devices_late,hid_dir/'NativeHidInput.late.o',hid_dir/'hid-original-bindings.o'])
 sources=[ROOT/'drivers/GopFramebuffer/NativeLegacyDisplay.cpp',ROOT/'drivers/GopFramebuffer/NativeLegacyRequest.h',source,
-         keystore_source,ROOT/'drivers/AppleKeyStoreState/NativeKeyStoreEvents.cpp',hid_source,touch_source,virtio_input_source,virtio_net_source,data_store_source,hid_devices_source,
+         keystore_source,ROOT/'drivers/AppleKeyStoreState/NativeKeyStoreEvents.cpp',hid_source,touch_source,virtio_input_source,virtio_net_source,data_store_source,battery_source,hid_devices_source,
          shared_window_source,metal_publish_source,accelerator_source,ROOT/'drivers/QemuMetalFrontend/OriginalAcceleratorABI.h',
          ROOT/'drivers/ShengHidInput/NativeHidInput.cpp',ROOT/'scripts/build-sheng-hid-input.py']
 print(run(['python3',ROOT/'scripts/build-arm-driver.py','NativeGOPPresenter'],text=True),end='')
