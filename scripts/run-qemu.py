@@ -8,6 +8,7 @@ keeps the serial log and takes a screenshot over QMP at a fixed interval. Output
 import argparse
 import atexit
 import datetime
+import hashlib
 import importlib.util
 import json
 import os
@@ -80,6 +81,12 @@ parser.add_argument('--camera', metavar='BACK[,FRONT]',
                     help='with --metal, what the guest\'s cameras see (package/Camera): a picture, a film, which repeats, or "mac" for '
                          'this Mac\'s camera, which macOS asks permission for and which only runs while the guest uses it. A camera '
                          'without a source shows a test picture; scripts/qemu-camera.py changes the source of a running guest')
+parser.add_argument('--data', type=Path, metavar='FILE',
+                    help='experimental: keep the Data volume (photos, settings, documents) in FILE from one run to the next. After a restart the '
+                         'applications that are not on the sealed volume (Notes, Clock, those of install-app.py) are missing from the home screen. '
+                         'A new file starts from the '
+                         'payload\'s seed, and so does one of another seed with --data-reset. Default: a file of this run, removed at its end')
+parser.add_argument('--data-reset', action='store_true', help='with --data, start again from the seed')
 parser.add_argument('--accel', choices=('tcg', 'hvf'), default='tcg',
                     help='tcg emulates a Cortex-A710; hvf runs the guest on this Mac\'s CPU (Hypervisor.framework). The '
                          'payload must be built for the same accelerator: UNIXNU_QEMU_ACCEL=hvf for hvf')
@@ -158,6 +165,35 @@ if timebase != expected:
 described = sum(re.fullmatch(r'cpu\d+', child[0]) is not None for child in node(tree, 'cpus')[2])
 if not 1 <= args.smp <= described:
     raise SystemExit(f'--smp {args.smp}: the payload\'s device tree describes {described} CPUs (board.toml cpu_regs)')
+# The Data volume's changes (package/DataStore.cpp): a sparse file as large as the volume with the store's own blocks. The first use of a
+# file tells the kernel to make the store (data-reset=1); a store of another seed the kernel leaves alone and could then not write.
+data_file, data_new = None, True
+if args.os_root:
+    seed = next(iter(sorted((esp / 'EFI/UniXNU/Payloads').glob('*.dbr')) + sorted((esp / 'EFI/UniXNU/Payloads').glob('*data*'))), None)
+    data_file = args.data.expanduser().resolve() if args.data else out / 'data.img'
+    note = data_file.with_name(data_file.name + '.json')
+    identity = dict(seed=hashlib.sha256(seed.read_bytes()).hexdigest()) if seed else {}
+    if data_file.exists() and not args.data_reset:
+        if not note.exists() or json.loads(note.read_text()) != identity:
+            raise SystemExit(f'{data_file} belongs to another build of the Data seed: --data-reset starts it again, and what is in it is lost')
+        data_new = False
+    else:
+        data_file.unlink(missing_ok=True)
+        with data_file.open('wb') as handle:
+            handle.truncate((16 << 30) + (64 << 20))
+        note.write_text(json.dumps(identity))
+    if data_new:
+        config = config.replace('args = "', 'args = "data-reset=1 ', 1)
+        (esp / 'EFI/UniXNU/unixnu.toml').write_text(config)
+
+
+def data_disk():
+    # A file of this run only need not reach the Mac's disk.
+    return ['-blockdev', json.dumps({'driver': 'raw', 'node-name': 'data', 'cache': {'no-flush': not args.data}, 'discard': 'unmap',
+                                     'file': {'driver': 'file', 'filename': str(data_file), 'cache': {'no-flush': not args.data}, 'discard': 'unmap'}}),
+            '-device', 'virtio-blk-device,drive=data,serial=owner-data']
+
+
 if args.smp > 1:
     # The secondary CPUs start through PSCI CPU_ON (ArmCpu), which QEMU answers on the hvc conduit. XNU sends a CPU no IPI
     # until it has taken one, so each sends itself the first (armcpu-self-ipi=1); without it no IPI is ever sent, and the
@@ -247,6 +283,7 @@ if args.os_root:
                                          'file': {'driver': 'file', 'filename': str(systemos), 'read-only': True,
                                                   'locking': 'off'}}),
                 '-device', 'virtio-blk-device,drive=systemos',
+                *data_disk(),
                 # The pointer and keyboard of the QEMU window for package/VirtioInput.cpp: a click and drag is a touch,
                 # with Option held a stroke of the Apple Pencil; Home or F1 is the Home button. QEMU sends its input to them once the
                 # driver has started them.
@@ -281,6 +318,9 @@ def clean():
     for host in hosts:
         host.wait(timeout=30)
     shared_ram.unlink(missing_ok=True)
+    if data_file and not args.data:
+        data_file.unlink(missing_ok=True)
+        data_file.with_name(data_file.name + '.json').unlink(missing_ok=True)
     shutil.rmtree(work, ignore_errors=True)
 
 

@@ -366,10 +366,13 @@ def trust(*cdhashes):
     return out
 
 
+DATA_GIB = 16
+
+
 def seed():
     sys.path.insert(0, str(ROOT / 'drivers/DarwinBoot/Test'))
     import packed_ramdisk
-    output = OUT / 'owner-data-1g-metal.dbr'
+    output = OUT / 'owner-data-metal.dbr'
     output.unlink(missing_ok=True)
     extra = overlays()
     logical, extents = packed_ramdisk.regions(SEED.read_bytes())
@@ -449,7 +452,12 @@ def seed():
                 os.chmod(file, 0o644)
         finally:
             subprocess.run(['hdiutil', 'detach', attached['system-entities'][0]['dev-entry']], check=True)
-        run([sys.executable, ROOT / 'drivers/DarwinBoot/Test/packed_ramdisk.py', raw, output])
+        small = Path(work) / 'seed.dbr'
+        run([sys.executable, ROOT / 'drivers/DarwinBoot/Test/packed_ramdisk.py', raw, small])
+        # 16 GiB: above 2 GiB the volume keeps what changes in a file on the Mac, not in memory (package/DataStore.cpp). The seed holds the
+        # pages that are not empty only, so it is no larger than before.
+        subprocess.run([sys.executable, str(ROOT / 'scripts/seed-data-grow.py'), '--gib', str(DATA_GIB), str(small), str(output)], check=True,
+                       stdout=subprocess.DEVNULL)
     print('Data seed', output)
     return output
 
