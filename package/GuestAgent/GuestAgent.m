@@ -29,6 +29,7 @@
 #include <sys/file.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/sysctl.h>
 #include <unistd.h>
 #include <xpc/xpc.h>
 
@@ -140,6 +141,57 @@ static NSDictionary *serve(NSDictionary *request) {
     if ([op isEqual:@"open"]) {
         const BOOL opened = ((BOOL (*)(id, SEL, id))objc_msgSend)(workspace(), sel_registerName("openApplicationWithBundleID:"), request[@"bundle"]);
         return opened ? @{@"ok": @YES} : @{@"error": @"not opened"};
+    }
+    if ([op isEqual:@"register"] || [op isEqual:@"unregister"]) {
+        // One application of /Applications for LaunchServices, or no longer: what installd tells it of a system application.
+        NSURL *url = [NSURL fileURLWithPath:path isDirectory:YES];
+        if ([op isEqual:@"unregister"])
+            return ((BOOL (*)(id, SEL, id))objc_msgSend)(workspace(), sel_registerName("unregisterApplication:"), url) ? @{@"ok": @YES} : @{@"error": @"not unregistered"};
+        NSDictionary *(^describe)(NSString *, NSString *) = ^(NSString *place, NSString *type) {
+            NSDictionary *information = [NSDictionary dictionaryWithContentsOfFile:[place stringByAppendingPathComponent:@"Info.plist"]];
+            NSString *identifier = information[@"CFBundleIdentifier"];
+            if (!identifier) return (NSDictionary *)nil;
+            NSMutableDictionary *all = [@{
+                @"ApplicationType": type, @"CFBundleIdentifier": identifier, @"CodeInfoIdentifier": identifier, @"CompatibilityState": @0, @"Path": place,
+                @"IsContainerized": @YES, @"IsDeletable": @NO, @"IsAdHocSigned": @YES, @"SignerOrganization": @"Apple Inc.", @"SignatureVersion": @132352,
+                @"SignerIdentity": @"Apple iPhone OS Application Signing", @"LSInstallType": @1, @"HasMIDBasedSINF": @0, @"MissingSINF": @0, @"FamilyID": @0,
+                @"IsOnDemandInstallCapable": @0} mutableCopy];
+            NSDictionary *entitlements = request[@"entitlements"][identifier];
+            if (entitlements) all[@"Entitlements"] = entitlements;
+            return (NSDictionary *)all;
+        };
+        NSMutableDictionary *application = [describe(path, @"System") mutableCopy];
+        if (!application) return @{@"error": @"no application there"};
+        NSMutableDictionary *extensions = [NSMutableDictionary dictionary];
+        NSString *place = [path stringByAppendingPathComponent:@"PlugIns"];
+        for (NSString *name in [files contentsOfDirectoryAtPath:place error:nil]) {
+            NSMutableDictionary *extension = [describe([place stringByAppendingPathComponent:name], @"PluginKitPlugin") mutableCopy];
+            if (!extension || ![name.pathExtension isEqual:@"appex"]) continue;
+            extension[@"PluginOwnerBundleID"] = application[@"CFBundleIdentifier"];
+            extensions[extension[@"CFBundleIdentifier"]] = extension;
+        }
+        application[@"_LSBundlePlugins"] = extensions;
+        return ((BOOL (*)(id, SEL, id))objc_msgSend)(workspace(), sel_registerName("registerApplicationDictionary:"), application) ? @{@"ok": @YES}
+            : @{@"error": @"LaunchServices did not take it"};
+    }
+    if ([op isEqual:@"terminate"]) {
+        // The mobile user's processes of this name, before their files are replaced.
+        int query[] = {CTL_KERN, KERN_PROC, KERN_PROC_UID, (int)getuid()}, ended = 0;
+        size_t size = 0;
+        if (sysctl(query, 4, NULL, &size, NULL, 0)) return @{@"error": @(strerror(errno))};
+        NSMutableData *all = [NSMutableData dataWithLength:size += 32 * sizeof(struct kinfo_proc)];
+        if (sysctl(query, 4, all.mutableBytes, &size, NULL, 0)) return @{@"error": @(strerror(errno))};
+        const struct kinfo_proc *process = all.bytes;
+        for (size_t i = 0; i < size / sizeof *process; i++)
+            if (!strncmp(process[i].kp_proc.p_comm, [request[@"name"] UTF8String], MAXCOMLEN) && process[i].kp_proc.p_pid != getpid()) ended += !kill(process[i].kp_proc.p_pid, SIGKILL);
+        return @{@"ok": @YES, @"ended": @(ended)};
+    }
+    if ([op isEqual:@"refresh"]) {
+        // LaunchServices looks through all of /Applications again, which takes it a quarter of a minute.
+        const SEL rebuild = sel_registerName("_LSPrivateRebuildApplicationDatabasesForSystemApps:internal:user:");
+        if (![workspace() respondsToSelector:rebuild]) return @{@"error": @"LaunchServices has no such method"};
+        const BOOL done = ((BOOL (*)(id, SEL, BOOL, BOOL, BOOL))objc_msgSend)(workspace(), rebuild, YES, YES, NO);
+        return done ? @{@"ok": @YES} : @{@"error": @"LaunchServices did not look"};
     }
     if ([op isEqual:@"volume"]) {
         // The volume a path is on, as statfs and Foundation have it, and whether a bookmark of that volume leads back to it: LaunchServices

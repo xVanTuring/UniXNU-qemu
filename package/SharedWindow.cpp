@@ -22,6 +22,8 @@ volatile uint32_t native_shared_window_stage;
 void native_shared_window_probe(void);
 void *native_shared_window_page(uint64_t offset, uint64_t bytes);
 bool native_fw_cfg_read(const char *name, char *text, size_t capacity);
+void native_qemu_metal_grant(const char *process);
+kern_return_t load_legacy_trust_cache(const uint8_t *module_data, const size_t module_size);
 }
 
 namespace {
@@ -97,8 +99,57 @@ uint64_t windowSize;
 IOWorkLoop *loop;
 IOTimerEventSource *timer;
 
+// Programs that the Mac puts into the running guest (scripts/install-app.py): their CDHashes, which the kernel takes as a trust cache of
+// their own (patches/xnu/zzyg-native-owner-runtime-trust.patch). Without a hash there it runs none of them.
+constexpr uint64_t kTrust = 0xa000, kTrustMagic = 0x3154535552545145;      // "EQTRUST1"
+constexpr uint32_t kTrustHashes = 128;
+struct TrustBox {
+    uint64_t magic;            // guest, once it takes requests
+    uint64_t request;          // host: a new number asks for the hashes below
+    uint64_t answered;         // guest: the last request handled
+    uint32_t count, status;    // host; guest: load_legacy_trust_cache's answer
+    uint8_t hashes[kTrustHashes][20];   // host, in ascending order
+    char process[32];          // host: a process that gets a Metal device too (QemuMetalPublish.cpp), or nothing
+};
+#pragma pack(push, 1)
+struct TrustModule {
+    uint32_t version;
+    uint64_t identifier[2];
+    uint32_t count;
+    struct {uint8_t hash[20], type, flags, category, reserved;} entries[kTrustHashes];
+};
+#pragma pack(pop)
+void takeTrust() {
+    volatile TrustBox *box = reinterpret_cast<volatile TrustBox *>(reinterpret_cast<uintptr_t>(mailbox) + kTrust);
+    if (box->magic != kTrustMagic) {box->answered = box->request; __asm__ volatile("dmb ish" ::: "memory"); box->magic = kTrustMagic;}
+    const uint64_t request = box->request;
+    if (request == box->answered) return;
+    __asm__ volatile("dmb ish" ::: "memory");
+    const uint32_t count = box->count;
+    kern_return_t status = kIOReturnBadArgument;
+    TrustModule *module = count && count <= kTrustHashes ? static_cast<TrustModule *>(IOMalloc(sizeof(TrustModule))) : nullptr;
+    if (module) {
+        bzero(module, sizeof(*module));
+        module->version = 2; module->identifier[0] = kTrustMagic; module->identifier[1] = mach_absolute_time(); module->count = count;
+        for (uint32_t i = 0; i < count; i++) {
+            for (unsigned j = 0; j < 20; j++) module->entries[i].hash[j] = box->hashes[i][j];
+            module->entries[i].type = 2;   // SHA-256
+        }
+        status = load_legacy_trust_cache(reinterpret_cast<const uint8_t *>(module), offsetof(TrustModule, entries) + count * sizeof(module->entries[0]));
+        IOFree(module, sizeof(TrustModule));
+    }
+    char process[sizeof(box->process)];
+    for (unsigned i = 0; i < sizeof(process); i++) process[i] = box->process[i];
+    process[sizeof(process) - 1] = 0;
+    if (process[0]) native_qemu_metal_grant(process);
+    box->status = (uint32_t)status;
+    __asm__ volatile("dmb ish" ::: "memory");
+    box->answered = request;
+}
+
 void tick(OSObject *, IOTimerEventSource *source) {
     mailbox->ticks = mailbox->ticks + 1;
+    takeTrust();
     uint64_t request = mailbox->request;
     if (request != mailbox->answered) {
         __asm__ volatile("dmb ish" ::: "memory");

@@ -33,6 +33,7 @@ What QEMU does not cover: the stock bootloader, the board firmware, UFS, the pan
 | `package/HidDevices.cpp`, `scripts/qemu-pencil.py`, `scripts/check-pencil.py`, `package/PencilTest` | The Apple Pencil and the hardware keyboard (see [Pencil and keyboard](#pencil-and-keyboard)): two HID devices under the original IOHIDEventDriver, a tool that draws strokes with force, altitude and azimuth, an application that logs what UIKit gives it, and the check that compares the two |
 | `package/Camera`, `scripts/qemu-camera.py`, `package/CameraTest` | The cameras (see [Cameras](#cameras)): the camera extension in the guest, `CameraPlugin.m` which makes its two cameras the iPad's own, the program that supplies the pictures on this Mac, and a test application |
 | `package/VirtioNet.cpp`, `scripts/guest-page.py` | The network card (see [Network](#network)) as en0, and the page that answers on the closed network: what WebKit draws, transfer speed, `/layers`, `/cores` |
+| `scripts/install-app.py` | Installs applications into the running guest (see [Applications from the Mac](#applications-from-the-mac)) |
 | `package/GuestAgent`, `scripts/guest-agent.py` | A development helper in the guest, reached over the closed network (`--agent`): the system's log, files, preferences, crash reports, applications, device capabilities |
 | `package/QemuRamfbPkg`, `scripts/build-qemu-ramfb-efi.py` | A UEFI driver that `run-qemu.py` loads before DarwinBoot: it switches ramfb to the size of the fw_cfg item `opt/org.unixnu/ramfb-size` and makes it the only mode of every GOP instance, so UniXNU, DarwinBoot and the kernel use it. The firmware's ramfb driver offers 640x480, 800x600 and 1024x768 only |
 | `scripts/qemu-ps.py` | The guest's processes (PID, state, name) of a running `run-qemu.py`, read from the kernel's `allproc` through the QEMU monitor; `--value` reads kernel globals such as the display's counters, `--log` saves the kernel log |
@@ -174,7 +175,20 @@ There is no OpenGL ES: Apple's renderer over Metal starts on this device, but ha
 
 ### System applications
 
-The kernel needs the patches of this port that are not in UniXNU yet: `native-non-cprotect-compat`, `zzyd-native-applications-union`, `zzye-native-launchd-jobs-owner` and `zzyf-native-union-volume-identity`. With `applications-union=1` the applications that iPadOS keeps in `/private/var/staged_system_apps`, and this board's own, appear in `/Applications`; the same mechanism puts the camera service into `/usr/libexec`, where launchd starts it for a job of its signed cache, and the camera plug-in into `/System/Library/MediaCapture`.
+The kernel needs the patches of this port that are not in UniXNU yet: `native-non-cprotect-compat`, `zzyd-native-applications-union`, `zzye-native-launchd-jobs-owner`, `zzyf-native-union-volume-identity` and `zzyg-native-owner-runtime-trust`. With `applications-union=1` the applications that iPadOS keeps in `/private/var/staged_system_apps`, and this board's own, appear in `/Applications`; the same mechanism puts the camera service into `/usr/libexec`, where launchd starts it for a job of its signed cache, and the camera plug-in into `/System/Library/MediaCapture`.
+
+### Applications from the Mac
+
+`scripts/install-app.py` puts an application that Xcode has built for a device into the running guest (`run-qemu.py --metal --net ... --agent`):
+
+```sh
+xcodebuild -scheme NAME -destination generic/platform=iOS -derivedDataPath build CODE_SIGNING_ALLOWED=NO
+python3 out/qemu/tree/scripts/install-app.py --open build/Build/Products/Debug-iphoneos/NAME.app     # or an .ipa, an .xcarchive
+python3 out/qemu/tree/scripts/install-app.py --list
+python3 out/qemu/tree/scripts/install-app.py --remove BUNDLE_ID
+```
+
+It signs a copy with 4 KiB pages, asks the kernel through the shared window to trust the new CDHashes (`owner-runtime-trust=1` and `zzyg-native-owner-runtime-trust.patch`, which is not in UniXNU yet), copies the bundle over the helper's connection into the directory shown in `/Applications`, and registers it with LaunchServices. The application has a data container of its own, which a new version keeps, and a Metal device. A build for the simulator and an application from the App Store, which is encrypted, are refused. Xcode and Finder do not list the guest: that takes Apple's pairing over USB.
 
 ### Trackpad
 

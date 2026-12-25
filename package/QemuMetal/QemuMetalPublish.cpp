@@ -86,3 +86,15 @@ void native_qemu_metal_publish(void)
         publishGrant(name);
     }
 }
+
+// One more, for an application that was put into the running guest (SharedWindow.cpp).
+extern "C" void native_qemu_metal_grant(const char *process);
+void native_qemu_metal_grant(const char *process) {
+    static char granted[32][32];
+    static unsigned count;
+    for (unsigned i = 0; i < count; i++)
+        if (!strncmp(granted[i], process, sizeof granted[i])) return;
+    if (!native_qemu_metal_grants || count == 32) return;   // no accelerator, or too many
+    strlcpy(granted[count++], process, sizeof granted[0]);
+    publishGrant(process);
+}

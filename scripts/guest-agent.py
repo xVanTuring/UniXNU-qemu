@@ -11,7 +11,9 @@
   guest-agent.py volume PATH                                         the volume of a path
   guest-agent.py database                                            LaunchServices' database as text
   guest-agent.py crashes [PROCESS]                                   crash reports, the crashed thread's frames
-  guest-agent.py apps | open BUNDLE_ID | record BUNDLE_ID            LaunchServices"""
+  guest-agent.py apps | open BUNDLE_ID | record BUNDLE_ID | refresh  LaunchServices; refresh: look through /Applications again
+  guest-agent.py register APPLICATION [ENTITLEMENTS] | unregister APPLICATION   one application there; the entitlements, by bundle identifier, as JSON
+  guest-agent.py terminate NAME                                      the mobile user's processes of that name"""
 import argparse
 import base64
 import json
@@ -27,7 +29,7 @@ parser.add_argument('--run', type=Path)
 parser.add_argument('--match', default='')
 parser.add_argument('--seconds', type=float, default=20)
 parser.add_argument('--debug', action='store_true', help='log: the messages of level Info and Debug too (the first log of a boot decides)')
-parser.add_argument('op', choices=('log', 'ls', 'get', 'put', 'push', 'remove', 'volume', 'database', 'extensions', 'signal', 'preference', 'services', 'gestalt', 'encoders', 'crashes', 'apps', 'open', 'record'))
+parser.add_argument('op', choices=('log', 'ls', 'get', 'put', 'push', 'remove', 'volume', 'database', 'extensions', 'signal', 'preference', 'services', 'gestalt', 'encoders', 'crashes', 'apps', 'open', 'record', 'refresh', 'register', 'unregister', 'terminate'))
 parser.add_argument('arguments', nargs='*')
 args = parser.parse_args()
 run = args.run or max((ROOT.parent / 'run').iterdir())
@@ -128,6 +130,12 @@ try:
         print('\n'.join(ask('services', **{'class': given[0]})['services']))
     elif args.op == 'signal':
         ask('signal', pid=int(given[0]), signal=int(given[1]) if len(given) > 1 else 15, after=float(given[2]) if len(given) > 2 else 0)
+    elif args.op == 'refresh':
+        ask('refresh')
+    elif args.op == 'register':
+        ask('register', path=given[0], entitlements=json.loads(Path(given[1]).read_text()) if len(given) > 1 else {})
+    elif args.op == 'terminate':
+        ask('terminate', name=given[0])
     elif args.op == 'database':
         ask('database', path='/private/var/tmp/launchservices.txt')
         sys.stdout.buffer.write(base64.b64decode(ask('get', path='/private/var/tmp/launchservices.txt')['data']))
