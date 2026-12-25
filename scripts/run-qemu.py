@@ -59,7 +59,7 @@ parser.add_argument('--metal', action='store_true',
                          'window unless --shared-window says otherwise, and qemu-metal-host serving it (build-qemu-metal.py '
                          'host), with its log in RUN_DIR/metal-host.log. The payload carries the plugin (build-qemu-metal.py guest)')
 parser.add_argument('--metal-clients', default='iconservicesagent,CollectionsPoster,PosterBoard,WidgetRenderer_Default,com.apple.WebKit.GPU,MobileNotes,'
-                                                   'MobileSlideShow,mediaserverd,Camera,Photo Booth,CameraTest',
+                                                   'MobileSlideShow,Freeform,mediaserverd,Camera,Photo Booth,CameraTest',
                     help='with --metal, the processes besides the render server that get a device, separated by commas (at most '
                          'twelve at a time): the kernel grants each its connection, which its sandbox would refuse. Core Image '
                          'without Metal crashes the icon service, and Settings waits on it')
@@ -162,7 +162,9 @@ if args.smp > 1:
     # The secondary CPUs start through PSCI CPU_ON (ArmCpu), which QEMU answers on the hvc conduit. XNU sends a CPU no IPI
     # until it has taken one, so each sends itself the first (armcpu-self-ipi=1); without it no IPI is ever sent, and the
     # CPUs spin on tens of thousands of timer interrupts a second instead.
-    config = config.replace('args = "', 'args = "smp=1 armcpu-self-ipi=1 ', 1)
+    # The CPUs are threads of this Mac, which leaves one waiting when it is busy; the others then wait for the lock whose turn is that CPU's.
+    # The kernel calls it a deadlock and panics after 0.125 s ("Ticket spinlock timeout"), or 0.25 s for its other spin locks: 10 s here.
+    config = config.replace('args = "', 'args = "smp=1 armcpu-self-ipi=1 slto_us=10000000 tlto_us=10000000 ', 1)
     (esp / 'EFI/UniXNU/unixnu.toml').write_text(config)
 
 fixture = ROOT / 'build/native-user-fixture'

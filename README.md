@@ -178,7 +178,7 @@ The kernel needs the patches of this port that are not in UniXNU yet: `native-no
 
 ### Pencil and keyboard
 
-In QEMU's window, holding Option makes the pointer the Apple Pencil; the digit keys set its force, minus and equals its altitude, comma and period its azimuth. `scripts/qemu-pencil.py` draws strokes in which all of them change, at 240 samples a second paced by the guest:
+In QEMU's window, holding Option while dragging makes the pointer the Apple Pencil; the digit keys set its force, minus and equals its altitude, comma and period its azimuth. `scripts/qemu-pencil.py` draws strokes in which all of them change, at 240 samples a second paced by the guest:
 
 ```sh
 python3 out/qemu/tree/scripts/qemu-pencil.py 300,300,900,300,p=0.05:1,alt=90:20,s=1
@@ -228,6 +228,7 @@ Camera switches between the two, zooms and saves photos (JPEG) to Photos. Films 
 | Apple Pencil | works: force, altitude and azimuth reach UIKit and PencilKit (`check-pencil.py`) |
 | Typing | works, with the hardware keyboard or the one on the screen |
 | Screen size | 2736x2048 at two pixels to a point, the nearest size to the 12.9-inch iPad Pro's 2732x2048 whose rows are a multiple of 64 bytes (`run-qemu.py --screen`); the window scales it. Switching after the kernel has started is not possible (`PE_state` is read-only after boot) |
+| A busy Mac | the guest's CPUs are threads of this Mac and may have to wait. The kernel took that for a deadlock after 0.125 s (`Ticket spinlock timeout`), and the disk driver took the system disk offline after 1 s. `run-qemu.py` gives the locks 10 s (`slto_us`, `tlto_us`), the driver waits 30 s (a VirtioMmioBlock commit that is not in UniXNU yet): 60 pauses of 0.4 s of one CPU at a time pass, where the first few stopped the kernel before |
 | Vnodes | `kern.maxvnodes` 66560 in the device tree; the BCM2837 configuration's 1024 made the kernel kill apps, backboardd and SpringBoard |
 | Setup | skipped (`unixnu build payload --skip-setup`) |
 | FairPlay | its daemon cannot run without the kernel extension, and what asks it waited for ever (lockdownd, accountsd, Notes); the Data seed disables the daemon, and they go on without it |
