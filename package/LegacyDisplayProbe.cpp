@@ -91,7 +91,25 @@ volatile uint32_t native_legacy_prepare_calls,native_legacy_prepare_reason,nativ
 volatile uint32_t native_legacy_prepare_failures,native_legacy_prepare_retried,native_legacy_prepare_max_attempts;
 volatile uint64_t native_legacy_prepare_wait_us;
 static uint64_t probeNowUs(void) {uint64_t ns;absolutetime_to_nanoseconds(mach_absolute_time(),&ns);return ns/1000;}
+// The window on this Mac (package/QemuWindow) reads the scanout while this copies the next frame into it: a count in the shared window, odd
+// from before a copy until after it, tells it when it has a whole frame, and when there is a new one.
+void *native_shared_window_page(uint64_t offset,uint64_t bytes);
+static constexpr uint64_t kPictureCount=0x8000;
+static void pictureCount(bool copying) {
+    static volatile uint64_t *count;
+    if(!count)count=static_cast<volatile uint64_t *>(native_shared_window_page(kPictureCount,sizeof(uint64_t)));
+    if(!count)return;
+    __asm__ volatile("dmb ish" ::: "memory");
+    *count=copying?*count|1:(*count|1)+1;
+    __asm__ volatile("dmb ish" ::: "memory");
+}
+static bool prepareScanout(void);
 bool native_legacy_prepare_scanout(void) {
+    const bool ready=prepareScanout();
+    if(ready)pictureCount(true);
+    return ready;
+}
+static bool prepareScanout(void) {
     native_legacy_prepare_calls=native_legacy_prepare_calls+1;native_legacy_prepare_reason=0;native_legacy_prepare_attempts=0;
     if (!boot_progress_prepare_scanout) return true;
     if (ml_at_interrupt_context()) {native_legacy_prepare_reason=1;return false;}
@@ -254,6 +272,7 @@ void native_legacy_swap_validation_observed(bool accepted,unsigned reason,const 
 // Time of the pixel copy into the scanout buffer (counter ticks): swaps completed, last/maximum/sum, for the banner.
 volatile uint64_t native_legacy_copy_n,native_legacy_copy_last,native_legacy_copy_max,native_legacy_copy_sum,native_legacy_copy_bytes_last,native_legacy_copy_bytes_sum;
 void native_legacy_copy_timing_observed(uint64_t ticks,uint64_t bytes) {
+    pictureCount(false);
     native_legacy_copy_bytes_last=bytes;native_legacy_copy_bytes_sum=native_legacy_copy_bytes_sum+bytes;
     native_legacy_copy_n=native_legacy_copy_n+1;native_legacy_copy_last=ticks;native_legacy_copy_sum=native_legacy_copy_sum+ticks;
     if(ticks>native_legacy_copy_max)native_legacy_copy_max=ticks;

@@ -58,7 +58,7 @@ def host():
          '-o', OUT / 'qemu-camera-host'])
     # The size of QEMU's window (package/QemuWindow), for run-qemu.py --display cocoa.
     run(['xcrun', 'clang', '-fobjc-arc', '-O2', '-Wall', '-Wextra', '-Werror', '-dynamiclib', ROOT / 'kits/qemu/QemuWindow/QemuWindow.m',
-         '-framework', 'AppKit', '-o', OUT / 'qemu-window.dylib'])
+         '-framework', 'AppKit', '-framework', 'Metal', '-framework', 'QuartzCore', '-o', OUT / 'qemu-window.dylib'])
     return OUT / 'qemu-metal-host'
 
 

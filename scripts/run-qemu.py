@@ -299,9 +299,11 @@ if args.metal:
         sources = [part for pair in zip(('--back', '--front'), args.camera.split(',')) for part in pair if pair[1]]
         hosts.append(subprocess.Popen([str(metal_host.with_name('qemu-camera-host')), '--window', str(shared_ram), *sources],
                                       stderr=open(out / 'camera-host.log', 'w')))
-# A window of a useful size (package/QemuWindow), where the library is built.
+# A window of a useful size that shows whole frames (package/QemuWindow), where the library is built.
 fitter = ROOT / 'build/qemu-metal/qemu-window.dylib'
 environment = dict(os.environ, DYLD_INSERT_LIBRARIES=str(fitter)) if args.display == 'cocoa' and fitter.exists() else None
+if environment and args.shared_window:
+    environment['QEMU_WINDOW_SHARED'] = str(shared_ram)
 process = subprocess.Popen([str(part) for part in command], stdout=open(out / 'qemu.log', 'w'), stderr=subprocess.STDOUT, env=environment)
 
 
