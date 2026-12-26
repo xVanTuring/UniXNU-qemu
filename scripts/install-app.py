@@ -111,6 +111,9 @@ def sign(bundle):
             entitlements = plistlib.loads(had) if had.strip() else {}
             entitlements.setdefault('application-identifier', identifier)
             entitlements.update({'com.apple.private.security.container-required': identifier,
+                                 # The trust cache makes it a platform binary, which the kernel kills for setting an exception port as
+                                 # crash reporters do (EXC_GUARD, SET_EXCEPTION_BEHAVIOR; osfmk/kern/ipc_tt.c).
+                                 'com.apple.private.set-exception-port': True,
                                  # What an application's own sandbox allows it, for Metal (package/QemuMetal).
                                  'com.apple.security.iokit-user-client-class': ['IOSurfaceRootUserClient', 'AGXDeviceUserClient']})
             kept[identifier] = entitlements
