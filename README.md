@@ -61,6 +61,8 @@ What is done, what is not and what comes next is in [PROGRESS.md](PROGRESS.md) (
 
 ## Build and run
 
+**Host platform:** This repository currently targets macOS (Apple Silicon). The base kernel (`qemu_defconfig`) and a headless TCG run do not require macOS-specific runtime tools, but the full iPadOS userland and host integrations depend on macOS (`hdiutil` to attach the OS image and grow the APFS Data seed, Hypervisor.framework `hvf` and `sysctl hw.tbfrequency`, Cocoa windowing, Metal, and VideoToolbox). Linux host compatibility is not implemented yet and will be addressed later.
+
 Needs QEMU (`brew install qemu`) besides the [host tools](https://unixnu.com/guide/requirements). Clone [UniXNU](https://github.com/UniXNU/UniXNU) (with `--recurse-submodules`) and this repository side by side, and work in UniXNU:
 
 ```sh
